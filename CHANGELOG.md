@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-11-29
+
 ### Added
 - Optional confirmations for three destructive actions that have always run
   without asking. They stay off by default, so nothing changes unless you turn
