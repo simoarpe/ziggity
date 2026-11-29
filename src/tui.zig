@@ -1566,7 +1566,12 @@ fn renderHook(ctx: *anyopaque) void {
 fn sidePanelWidth(total: u16, percent: u8) u16 {
     const raw: u16 = @intCast((@as(u32, total) * percent) / 100);
     const main_floor: u16 = if (total > 20) total - 20 else total;
-    return @max(@as(u16, 20), @min(raw, main_floor));
+    // The 20-column minimum keeps the side panels usable, but it can exceed the
+    // terminal when the whole width is under 20 (reachable now that the layout
+    // renders down to 10 columns). Never return more than `total`, so the main
+    // panel's `width - side_w` cannot underflow; the main panel is simply hidden
+    // at those widths and the side panels take the full width.
+    return @min(total, @max(@as(u16, 20), @min(raw, main_floor)));
 }
 
 /// Height of the stacked side section in portrait mode: `percent` of the body
@@ -1803,7 +1808,7 @@ fn render(vx: *vaxis.Vaxis, app: *app_mod.App) void {
         side_body = body_h;
         mx = side_w;
         my = 0;
-        mw = root.width - side_w;
+        mw = root.width -| side_w; // side_w is capped to the width; saturating is defensive
         mh = body_h;
     }
 
@@ -6906,6 +6911,17 @@ test "side panel width scales with the terminal, no fixed cap" {
     try std.testing.expect(120 - sidePanelWidth(120, 90) >= 20);
     // A small floor keeps the panel usable on a narrow terminal.
     try std.testing.expectEqual(@as(u16, 20), sidePanelWidth(50, 33));
+    // Never wider than the terminal itself: below the 20-column floor the side
+    // column takes the whole width (the main panel is hidden), so the main
+    // panel's `width - side_w` can never underflow. Reachable now that the
+    // layout renders down to 10 columns.
+    var w: u16 = 10;
+    while (w < 30) : (w += 1) {
+        for ([_]u8{ 0, 33, 50, 90, 100 }) |p| {
+            const sw = sidePanelWidth(w, p);
+            try std.testing.expect(sw <= w);
+        }
+    }
 }
 
 test "wrapText wraps at word and line boundaries" {

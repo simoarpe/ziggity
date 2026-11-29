@@ -16,6 +16,13 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- ziggity no longer aborts with an integer overflow when the terminal is resized
+  to a very narrow width. A short window between 10 and 19 columns wide tried to
+  reserve a side column wider than the whole terminal, which underflowed the main
+  panel's width. The side column is now capped to the terminal width, so the side
+  panels fill it and the main panel is hidden until there is room for both.
+
 ## [0.67.0] - 2026-11-26
 
 ### Added
