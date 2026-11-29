@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.68.0] - 2026-11-29
+
 ### Fixed
 - ziggity no longer aborts with an integer overflow when the terminal is resized
   to a very narrow width. A short window between 10 and 19 columns wide tried to
