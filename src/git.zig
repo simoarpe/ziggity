@@ -120,6 +120,21 @@ fn literalPathspec(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 /// when untracked, deletes) the unrelated file. `isReadOnly` skips past it.
 const literal_pathspecs = "--literal-pathspecs";
 
+/// Config pinned on every git command ziggity runs (here and in the preview
+/// worker), so the diffs it parses and turns back into patches always use the
+/// standard `a/` and `b/` path prefixes. A user's `diff.noprefix`,
+/// `diff.mnemonicPrefix` (`i/`, `w/`), or custom `diff.srcPrefix` would
+/// otherwise change them, and `git apply` (which strips one leading path
+/// component) would then name the wrong file and fail. Only diff output is
+/// affected; `-c` outranks every config file, and unknown keys on an older git
+/// are ignored.
+pub const pinned_diff_config = [_][]const u8{
+    "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.srcPrefix=a/",
+    "-c", "diff.dstPrefix=b/",
+};
+
 /// Run a process like `std.process.run`, but retry briefly on a transient git
 /// lock error instead of surfacing it. Returns the last result either way; the
 /// returned stdout/stderr are owned by `allocator`. Used for every git command
@@ -368,6 +383,7 @@ pub const Git = struct {
         // no-op for write commands, which take the required index lock regardless.
         // Recorded command log keeps the logical args only (see `recordCommand`).
         try argv.append(self.allocator, "--no-optional-locks");
+        try argv.appendSlice(self.allocator, &pinned_diff_config);
         try argv.appendSlice(self.allocator, args);
 
         const result = try runWithLockRetry(self.allocator, self.io, .{
@@ -403,6 +419,35 @@ pub const Git = struct {
             return self.output(&.{ literal_pathspecs, "diff", "--staged", "--no-ext-diff", "--no-color", context_arg, "--", path });
         }
         return self.output(&.{ literal_pathspecs, "diff", "--no-ext-diff", "--no-color", context_arg, "--", path });
+    }
+
+    /// An untracked file's whole content as a diff against nothing (`git diff
+    /// --no-index /dev/null <path>`), so the staging view can show its lines and
+    /// let you pick some. Run inside the repository, git passes the file through
+    /// its clean filters and line ending rules first, so the lines are what
+    /// `git add` would store and a patch built from them can go straight to the
+    /// index. `--no-textconv` keeps a display-only conversion (a decrypting
+    /// textconv, say) out of that patch. `--no-index` exits 1 when its inputs
+    /// differ, the normal case here, so 0 and 1 both count as success. (The path
+    /// is a file system path, not a pathspec, so no literal flag is needed.)
+    pub fn untrackedFileDiff(self: *Git, path: []const u8, diff_context: u32) ![]u8 {
+        const context_arg = try std.fmt.allocPrint(self.allocator, "--unified={d}", .{diff_context});
+        defer self.allocator.free(context_arg);
+        var result = try self.exec(&.{ "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", context_arg, "--", "/dev/null", path });
+        errdefer result.deinit(self.allocator);
+        switch (result.term) {
+            .exited => |code| if (code > 1) return GitError.CommandFailed,
+            else => return GitError.CommandFailed,
+        }
+        self.allocator.free(result.stderr);
+        return result.stdout;
+    }
+
+    /// Whether `path` has an entry in the index (tracked, or staged as new).
+    pub fn pathInIndex(self: *Git, path: []const u8) !bool {
+        var result = try self.exec(&.{ literal_pathspecs, "ls-files", "--stage", "--", path });
+        defer result.deinit(self.allocator);
+        return result.ok() and result.stdout.len > 0;
     }
 
     /// The whole staged (or unstaged) diff with 3 lines of context — used to

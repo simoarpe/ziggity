@@ -201,6 +201,11 @@ The animation itself is in the [README](../README.md).
   [Staging layout](configuration.md#staging-layout-staging_split)). `d`
   discards the selected line(s) or hunk instead of staging them, at once by
   default; set `skip_confirm.discard_selection = false` to be asked first.
+  Untracked files open too, every line shown as an addition: staging some of
+  them adds the file with just those lines, and git's line ending rules and
+  filters apply as they would for `git add`. Discarding the whole hunk of an
+  untracked file is refused there (it would delete the file); use the Files
+  panel's discard menu.
 - Directory tree view (`` ` ``) for working tree files **and** a commit's or
   branch's file list: a `/` root, collapsible folders (`enter`), single child
   chains compressed to `a/b/c`. Selecting a folder shows the combined diff

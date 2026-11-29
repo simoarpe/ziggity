@@ -1134,6 +1134,9 @@ pub const PreviewJob = struct {
             // `git add` and come back empty (a spurious "No diff") until the next
             // refresh. No-op for `log`/`show`/`stash show`.
             try argv.append(gpa, "--no-optional-locks");
+            // Standard `a/`/`b/` prefixes whatever the user's diff config: the
+            // review's discard parses this text back into a patch.
+            try argv.appendSlice(gpa, &git_mod.pinned_diff_config);
             try argv.appendSlice(gpa, sec.argv);
             const res = std.process.run(gpa, io, .{
                 .argv = argv.items,
@@ -3777,6 +3780,10 @@ pub const App = struct {
     branch_tree: TreeState = undefined,
     staging_active: bool = false,
     staging_staged_view: bool = false,
+    /// The open file is untracked: its unstaged side is its whole content (a
+    /// diff against /dev/null) and its staged side is empty, until a first stage
+    /// puts it in the index and it becomes an ordinary added file.
+    staging_untracked: bool = false,
     staging_path: []u8 = &.{},
     staging_diff: []u8 = &.{},
     staging: ?diff_mod.ParsedDiff = null,
@@ -9077,7 +9084,8 @@ pub const App = struct {
     /// multi-file diff (a whole commit, a directory, a `W` comparison) has no one
     /// "entire file", so it is not offered there.
     pub fn reviewWholeFileAvailable(self: *const App) bool {
-        if (self.staging_active) return self.staging_path.len > 0;
+        // An untracked file's diff already shows every line of it.
+        if (self.staging_active) return self.staging_path.len > 0 and !self.staging_untracked;
         if (self.reviewCommitFile() != null) return true;
         if (self.diff_base != null) return false;
         if (self.contentFocus() != .files) return false;
@@ -9136,7 +9144,7 @@ pub const App = struct {
     fn buildWholeFileRaw(self: *App) ?[]u8 {
         const whole_context: u32 = 1_000_000; // far past any real file length
         if (self.staging_active) {
-            if (self.staging_path.len == 0) return null;
+            if (self.staging_path.len == 0 or self.staging_untracked) return null;
             return self.git.rawFileDiff(self.staging_path, self.staging_staged_view, whole_context) catch null;
         }
         if (self.reviewCommitFile()) |cf| {
@@ -9222,6 +9230,11 @@ pub const App = struct {
     /// `skip_confirm.discard_selection = false` it asks first.
     fn discardReviewHunk(self: *App) !void {
         if (self.foregroundBusy()) return self.setMessage("operation in progress...", .{});
+        // From an untracked file's staging view the one hunk is the whole file,
+        // so discarding it would delete the file, and git keeps no copy of
+        // untracked content. Leave that to the Files panel's discard menu.
+        if (self.staging_active and self.staging_untracked)
+            return self.setMessage("this would delete the untracked file; use d in the Files panel", .{});
         self.clearReviewSelection(); // the diff reloads, so a selection would be stale
         if (!self.staging_active) {
             // A worktree file only (not a commit/ref diff), unstaged, not partial.
@@ -20993,6 +21006,300 @@ test "opening the review clears a stale prompt flag so it can never answer for t
     try app.handleKey(.{ .codepoint = 'y' });
     try std.testing.expectEqual(Confirmation.undo, app.pending_confirmation.?);
     try std.testing.expectEqual(Mode.diff_review, app.mode);
+}
+
+/// The line index of the first line of `text` equal to `line`.
+fn testLineIndex(text: []const u8, line: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var i: usize = 0;
+    while (it.next()) |l| : (i += 1) {
+        if (std.mem.eql(u8, l, line)) return i;
+    }
+    return null;
+}
+
+/// Point the Files selection at `path`, whatever order the panel lists files in.
+fn testSelectFile(app: *App, path: []const u8) !void {
+    for (0..app.data.files.len) |i| {
+        app.file_index = i;
+        if (app.selectedFile()) |f| if (std.mem.eql(u8, f.path, path)) return;
+    }
+    return error.FileNotListed;
+}
+
+/// stdout of `git <args>` in the test repo, owned by `a`.
+fn testGitOut(app: *App, a: std.mem.Allocator, args: []const []const u8) ![]u8 {
+    const r = try app.git.exec(args);
+    defer a.free(r.stderr);
+    return r.stdout;
+}
+
+test "untracked file: stage some lines, the rest, then unstage line by line (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git commit -q --allow-empty -m init
+        \\printf 'one\ntwo\nthree\n' > n.txt
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    try app.refreshFiles();
+    try testSelectFile(&app, "n.txt");
+
+    // Enter on an untracked file opens it, all lines as additions.
+    try staging_mod.openStaging(&app);
+    try std.testing.expect(app.staging_active and app.staging_untracked);
+
+    // Stage just "two": the index holds that line only; the file is now added.
+    app.staging_cursor = testLineIndex(app.staging_diff, "+two").?;
+    try staging_mod.applyStagingSelection(&app);
+    {
+        const index = try testGitOut(&app, a, &.{ "show", ":n.txt" });
+        defer a.free(index);
+        try std.testing.expectEqualStrings("two\n", index);
+        const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
+        defer a.free(st);
+        try std.testing.expectEqualStrings("AM n.txt\n", st);
+    }
+    // From here it is an ordinary added file: the rest diffs against the index.
+    try std.testing.expect(!app.staging_untracked and app.staging_active and !app.staging_staged_view);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+two") == null);
+
+    // The `@@` header stages the rest.
+    app.staging_cursor = staging_mod.stagingFirstLine(&app);
+    try staging_mod.applyStagingSelection(&app);
+    {
+        const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
+        defer a.free(st);
+        try std.testing.expectEqualStrings("A  n.txt\n", st);
+    }
+
+    // Staged side: unstage just "two" (a new file's staged diff has no old side,
+    // which a plain reverse patch cannot handle).
+    try staging_mod.toggleStagingSide(&app);
+    try std.testing.expect(app.staging_staged_view);
+    app.staging_cursor = testLineIndex(app.staging_diff, "+two").?;
+    try staging_mod.applyStagingSelection(&app);
+    {
+        const index = try testGitOut(&app, a, &.{ "show", ":n.txt" });
+        defer a.free(index);
+        try std.testing.expectEqualStrings("one\nthree\n", index);
+    }
+
+    // Unstaging every remaining line takes the file out of the index: it is
+    // untracked again, and the view stays open on it.
+    app.staging_cursor = testLineIndex(app.staging_diff, "+one").?;
+    app.staging_anchor = testLineIndex(app.staging_diff, "+three").?;
+    try staging_mod.applyStagingSelection(&app);
+    {
+        const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
+        defer a.free(st);
+        try std.testing.expectEqualStrings("?? n.txt\n", st);
+    }
+    try std.testing.expect(app.staging_active and app.staging_untracked and !app.staging_staged_view);
+    const work = try app.git.readWorkingFile("n.txt");
+    defer a.free(work);
+    try std.testing.expectEqualStrings("one\ntwo\nthree\n", work);
+}
+
+test "untracked file: a partial stage stores what git add would (line endings, filters, mode, no final newline) (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git config core.autocrlf true
+        \\git config filter.enc.clean 'tr a-z n-za-m'
+        \\git config filter.enc.smudge 'tr a-z n-za-m'
+        \\printf 'secret.env filter=enc\n' > .gitattributes
+        \\git add .gitattributes
+        \\git commit -qm init
+        \\printf 'one\r\ntwo\r\nthree\r\n' > crlf.txt
+        \\printf 'password=hunter\napi=xyz\n' > secret.env
+        \\printf '#!/bin/sh\necho hi\n' > run.sh
+        \\chmod +x run.sh
+        \\printf 'first\nlast' > nonl.txt
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+
+    const Case = struct { path: []const u8, line: []const u8, blob: []const u8 };
+    const cases = [_]Case{
+        // core.autocrlf: the diff already shows LF, and LF is stored, as `git add` would.
+        .{ .path = "crlf.txt", .line = "+two", .blob = "two\n" },
+        // A clean filter (standing in for an encrypting one) has already run on
+        // the diff's lines, so they are stored as they are: filtered once, not
+        // twice (twice would turn this rot13 back into the plaintext).
+        .{ .path = "secret.env", .line = "+cnffjbeq=uhagre", .blob = "cnffjbeq=uhagre\n" },
+        .{ .path = "run.sh", .line = "+echo hi", .blob = "echo hi\n" },
+        // The last line keeps having no newline.
+        .{ .path = "nonl.txt", .line = "+last", .blob = "last" },
+    };
+    for (cases) |c| {
+        try app.refreshFiles();
+        try testSelectFile(&app, c.path);
+        try staging_mod.openStaging(&app);
+        try std.testing.expect(app.staging_untracked);
+        app.staging_cursor = testLineIndex(app.staging_diff, c.line).?;
+        try staging_mod.applyStagingSelection(&app);
+        var spec_buf: [64]u8 = undefined;
+        const spec = try std.fmt.bufPrint(&spec_buf, ":{s}", .{c.path});
+        const blob = try testGitOut(&app, a, &.{ "cat-file", "-p", spec });
+        defer a.free(blob);
+        try std.testing.expectEqualStrings(c.blob, blob);
+        try staging_mod.closeStaging(&app);
+    }
+    // The executable bit carried over from the file.
+    const ls = try testGitOut(&app, a, &.{ "ls-files", "-s", "run.sh" });
+    defer a.free(ls);
+    try std.testing.expect(std.mem.startsWith(u8, ls, "100755 "));
+}
+
+test "untracked file: guards for empty files, whole-file discard, and a file staged meanwhile (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git commit -q --allow-empty -m init
+        \\: > empty.txt
+        \\printf 'one\ntwo\n' > n.txt
+        \\printf 'a\nb\nc\n' > g.txt
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    try app.refreshFiles();
+
+    // An empty file has no lines to pick: the view does not open.
+    try testSelectFile(&app, "empty.txt");
+    try staging_mod.openStaging(&app);
+    try std.testing.expect(!app.staging_active);
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "no lines to pick in empty.txt"));
+
+    // Discarding the whole hunk would delete the untracked file: refused, in the
+    // staging view and in the review.
+    try testSelectFile(&app, "n.txt");
+    try staging_mod.openStaging(&app);
+    app.staging_cursor = staging_mod.stagingFirstLine(&app);
+    try staging_mod.discardStagingSelection(&app);
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "this would delete the untracked file"));
+    try app.openDiffReview();
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "this would delete the untracked file"));
+    try app.handleKey(.{ .codepoint = vaxis.Key.escape });
+    {
+        const work = try app.git.readWorkingFile("n.txt");
+        defer a.free(work);
+        try std.testing.expectEqualStrings("one\ntwo\n", work);
+    }
+    // A line discard edits the working file; it stays untracked.
+    app.staging_cursor = testLineIndex(app.staging_diff, "+two").?;
+    try staging_mod.discardStagingSelection(&app);
+    {
+        const work = try app.git.readWorkingFile("n.txt");
+        defer a.free(work);
+        try std.testing.expectEqualStrings("one\n", work);
+    }
+    try std.testing.expect(app.staging_active and app.staging_untracked);
+    try staging_mod.closeStaging(&app);
+
+    // Staged from elsewhere after the view opened: `git apply` refuses rather
+    // than overwrite the index entry, and the view switches to the file as added.
+    try testSelectFile(&app, "g.txt");
+    try staging_mod.openStaging(&app);
+    try testRunSetup(a, tio, &env, dir_path, "git add g.txt");
+    app.staging_cursor = testLineIndex(app.staging_diff, "+b").?;
+    try staging_mod.applyStagingSelection(&app);
+    try std.testing.expect(std.mem.indexOf(u8, app.message, "already exists in index") != null);
+    const index = try testGitOut(&app, a, &.{ "show", ":g.txt" });
+    defer a.free(index);
+    try std.testing.expectEqualStrings("a\nb\nc\n", index);
+    try std.testing.expect(!app.staging_untracked);
+}
+
+test "line staging works under diff.noprefix (pinned a/ b/ prefixes) (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\mkdir src
+        \\printf 'a\nb\n' > src/f.txt
+        \\git add src/f.txt
+        \\git commit -qm init
+        \\printf 'a\nB\n' > src/f.txt
+        \\git config diff.noprefix true
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    try app.refreshFiles();
+    try testSelectFile(&app, "src/f.txt");
+    try staging_mod.openStaging(&app);
+    try std.testing.expect(std.mem.startsWith(u8, app.staging_diff, "diff --git a/src/f.txt b/src/f.txt"));
+    app.staging_cursor = staging_mod.stagingFirstLine(&app);
+    try staging_mod.applyStagingSelection(&app);
+    const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
+    defer a.free(st);
+    try std.testing.expectEqualStrings("M  src/f.txt\n", st);
 }
 
 test "staging the last change falls back to the change above (e2e)" {

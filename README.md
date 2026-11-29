@@ -315,9 +315,9 @@ point, with demos:
 ## Features
 
 - **Staging down to the line**: open a file and stage single lines or whole
-  hunks. `d` discards at the same granularity, so one bad line goes away
-  without touching the rest of the file, and a split view can show unstaged
-  and staged side by side.
+  hunks, new untracked files included. `d` discards at the same granularity,
+  so one bad line goes away without touching the rest of the file, and a split
+  view can show unstaged and staged side by side.
 - **Review a diff side by side**: press `|` for a full-screen view with the old
   file on the left and the new on the right, lines aligned, numbered down each
   side, and the changed words picked out. `J`/`K` step between the changes, each

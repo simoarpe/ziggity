@@ -16,6 +16,28 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Added
+- Untracked files can be staged line by line. `enter` on a new file opens the
+  staging view with every line shown as an addition; staging some of them adds
+  the file to the index with just those lines (the rest stay unstaged), and
+  from then on it stages like any other file. git's line ending rules and
+  filters apply exactly as they would for `git add`. Staging every line, or the
+  `@@` header, simply adds the whole file. Discarding the whole hunk of an
+  untracked file is refused in the staging view and the side-by-side review,
+  since it would delete a file git has no copy of; the Files panel's discard
+  menu still does that.
+
+### Fixed
+- Unstaging some lines of a newly added file no longer fails with "new file
+  depends on old contents". Unstaging every line of it now makes the file
+  untracked again (and the staging view stays open on it) instead of leaving
+  an empty file in the index.
+- Line staging, discarding, and the side-by-side review's discard now work for
+  people who set `diff.noprefix`, `diff.mnemonicPrefix`, or a custom
+  `diff.srcPrefix` in their git config. ziggity now always reads diffs with the
+  standard `a/` and `b/` prefixes; before, `git apply` stripped part of the
+  real path and failed with "does not exist in index".
+
 ## [0.69.0] - 2026-11-29
 
 ### Added

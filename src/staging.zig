@@ -17,13 +17,16 @@ pub fn openStaging(app: *App) !void {
         try app.setMessage("no file selected", .{});
         return;
     };
-    if (!file.tracked and !file.has_staged) {
-        try app.setMessage("stage untracked files with space in the Files panel", .{});
-        return;
-    }
+    // An untracked file has nothing in the index yet: its staging view shows the
+    // whole content as additions (see `sideDiff`), and a first partial stage
+    // writes the picked lines as its index content.
+    const untracked = !file.tracked and !file.has_staged;
+    if (untracked and std.mem.endsWith(u8, file.path, "/"))
+        return app.setMessage("open a file inside {s} to stage it line by line", .{file.path});
     const path = try app.allocator.dupe(u8, file.path);
     clearStaging(app);
     app.staging_path = path;
+    app.staging_untracked = untracked;
     app.staging_staged_view = false;
     app.main_origin = .files;
     app.focus = .main;
@@ -32,7 +35,33 @@ pub fn openStaging(app: *App) !void {
     // overrides it for the current file only (not remembered across files).
     app.staging_split = stagingLayoutForOpen(app.config.staging_split, file.has_staged and file.has_unstaged);
     try loadStaging(app, false);
+    if (untracked and (app.staging == null or app.staging.?.hunks.len == 0)) {
+        // Empty, binary, or too large to diff: there are no lines to pick.
+        try closeStaging(app);
+        return app.setMessage("no lines to pick in {s}; stage it whole with space", .{file.path});
+    }
     try app.setMessage("staging {s}", .{file.path});
+}
+
+/// One side of the open file's diff. An untracked file has no index entry to
+/// diff against, so its unstaged side is its whole content as additions and its
+/// staged side is empty.
+fn sideDiff(app: *App, staged: bool) ![]u8 {
+    if (app.staging_untracked) {
+        if (staged) return app.allocator.alloc(u8, 0);
+        return app.git.untrackedFileDiff(app.staging_path, app.config.diff_context);
+    }
+    return app.git.rawFileDiff(app.staging_path, staged, app.config.diff_context);
+}
+
+/// An untracked file stops being one once something puts it in the index (a
+/// first stage here, or a `git add` elsewhere); from then on its diffs come from
+/// the index like any other file's.
+fn syncStagingUntracked(app: *App) void {
+    if (!app.staging_untracked) return;
+    if (app.git.pathInIndex(app.staging_path)) |in_index| {
+        if (in_index) app.staging_untracked = false;
+    } else |_| {}
 }
 
 /// Reload the staging diff for the current side. `keep_cursor` preserves the
@@ -55,9 +84,20 @@ pub fn reloadStagingAfterEdit(app: *App) !void {
         // Current side is empty; if the other side is empty too the file is
         // fully clean, so leave the staging view instead of sitting on a blank
         // pane. Otherwise stay put (the empty side shows its "no changes" hint).
-        const other = app.git.rawFileDiff(app.staging_path, !app.staging_staged_view, app.config.diff_context) catch return;
+        const other = sideDiff(app, !app.staging_staged_view) catch return;
         defer app.allocator.free(other);
-        if (other.len == 0) return closeStaging(app);
+        if (other.len == 0) {
+            // Unstaging every line of a newly added file takes it out of the
+            // index, so it is untracked again: stay open on its content (now
+            // all unstaged) instead of closing.
+            if (!app.staging_untracked and !(app.git.pathInIndex(app.staging_path) catch true)) {
+                app.staging_untracked = true;
+                app.staging_staged_view = false;
+                try loadStagingSide(app, true, false);
+                if (app.staging_diff.len > 0) return;
+            }
+            return closeStaging(app);
+        }
     }
 }
 
@@ -68,12 +108,16 @@ pub fn reloadStagingAfterEdit(app: *App) !void {
 /// reload would pull the ground out from under the user.
 pub fn refreshStagingIfChanged(app: *App) !void {
     if (!app.staging_active or app.staging_patch_mode or app.staging_anchor != null) return;
-    const fresh = app.git.rawFileDiff(app.staging_path, app.staging_staged_view, app.config.diff_context) catch return;
+    // An untracked file added elsewhere now diffs against the index.
+    const was_untracked = app.staging_untracked;
+    syncStagingUntracked(app);
+    if (was_untracked != app.staging_untracked) return reloadStagingAfterEdit(app);
+    const fresh = sideDiff(app, app.staging_staged_view) catch return;
     defer app.allocator.free(fresh);
     var changed = !std.mem.eql(u8, fresh, app.staging_diff);
     if (!changed and app.staging_split) {
         // In split view the read-only pane can change on its own, so check it too.
-        const other = app.git.rawFileDiff(app.staging_path, !app.staging_staged_view, app.config.diff_context) catch return;
+        const other = sideDiff(app, !app.staging_staged_view) catch return;
         defer app.allocator.free(other);
         changed = !std.mem.eql(u8, other, app.staging_other_diff);
     }
@@ -91,14 +135,15 @@ pub fn loadStagingSide(app: *App, keep_cursor: bool, allow_flip: bool) !void {
     app.allocator.free(app.staging_diff);
     app.staging_diff = &.{};
 
-    app.staging_diff = app.git.rawFileDiff(app.staging_path, app.staging_staged_view, app.config.diff_context) catch
+    syncStagingUntracked(app);
+    app.staging_diff = sideDiff(app, app.staging_staged_view) catch
         try app.allocator.dupe(u8, "");
 
     // If the active side has no diff but the other side does, switch to it — e.g.
     // opening a fully-staged file shows the staged changes rather than a blank
     // unstaged pane (and after staging the last change, flip to staged).
     if (allow_flip and app.staging_diff.len == 0) {
-        const other = app.git.rawFileDiff(app.staging_path, !app.staging_staged_view, app.config.diff_context) catch
+        const other = sideDiff(app, !app.staging_staged_view) catch
             try app.allocator.dupe(u8, "");
         if (other.len > 0) {
             app.allocator.free(app.staging_diff);
@@ -115,7 +160,7 @@ pub fn loadStagingSide(app: *App, keep_cursor: bool, allow_flip: bool) !void {
     app.allocator.free(app.staging_other_diff);
     app.staging_other_diff = &.{};
     if (app.staging_split) {
-        app.staging_other_diff = app.git.rawFileDiff(app.staging_path, !app.staging_staged_view, app.config.diff_context) catch
+        app.staging_other_diff = sideDiff(app, !app.staging_staged_view) catch
             try app.allocator.dupe(u8, "");
     }
 
@@ -310,6 +355,52 @@ fn nearestHunkHeader(hunks: []const diff_mod.Hunk, from: usize) usize {
     return hunks[hunks.len - 1].start_line;
 }
 
+/// The selected body lines of `hunk` (indices from its first line after `@@`):
+/// the cursor alone, or the range back to the anchor, clamped into the hunk.
+/// Only meaningful when the cursor is not on the `@@` header itself.
+const Selection = struct { lo: usize, hi: usize };
+
+fn selectionInHunk(app: *const App, hunk: diff_mod.Hunk) Selection {
+    const lo_abs = @min(app.staging_anchor orelse app.staging_cursor, app.staging_cursor);
+    const hi_abs = @max(app.staging_anchor orelse app.staging_cursor, app.staging_cursor);
+    const body_first = hunk.start_line + 1;
+    return .{ .lo = @max(lo_abs, body_first) - body_first, .hi = @min(hi_abs, hunk.end_line - 1) - body_first };
+}
+
+/// `space` on an untracked file. The `@@` header, or a selection covering every
+/// line, is the whole file: a plain `git add`. Anything less is applied to the
+/// index as a creation patch of just those lines (`git apply --cached`). The
+/// lines come from `git diff --no-index`, which inside the repository has
+/// already run git's line ending rules and clean filters, so the index gets
+/// what `git add` would store. And `git apply` refuses if the file reached the
+/// index meanwhile (staged elsewhere), instead of overwriting it. From then on
+/// the file is an ordinary added file and the usual patch path takes over.
+fn stageUntrackedSelection(app: *App, parsed: diff_mod.ParsedDiff, hunk_index: usize, on_header: bool, sel: Selection) !void {
+    const whole = on_header or diff_mod.selectionCoversAllChanges(app.staging_diff, parsed, hunk_index, sel.lo, sel.hi);
+    var result = if (whole) try app.git.stagePaths(&.{app.staging_path}) else blk: {
+        const patch = diff_mod.buildNewFilePartialPatch(app.allocator, app.staging_diff, parsed, hunk_index, sel.lo, sel.hi) catch |err| switch (err) {
+            error.EmptySelection => return app.setMessage("selection contains no change", .{}),
+            error.InvalidHunk => return app.setMessage("could not build patch for this hunk", .{}),
+            else => return err,
+        };
+        defer app.allocator.free(patch);
+        break :blk try app.git.applyPatch(patch, false);
+    };
+    defer result.deinit(app.allocator);
+    if (!result.ok()) {
+        const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
+        try app.setMessage("stage failed: {s}", .{if (stderr.len > 0) stderr else "git error"});
+        // It may have been staged elsewhere: show the file as it stands now.
+        app.refreshFiles() catch {};
+        return reloadStagingAfterEdit(app);
+    }
+    try app.setMessage("staged {s}", .{if (on_header) "hunk" else "selection"});
+    app.staging_anchor = null;
+    app.refreshFiles() catch {};
+    try reloadStagingAfterEdit(app);
+    if (on_header) advanceToNextHunk(app) else advanceToNextStageable(app);
+}
+
 pub fn applyStagingSelection(app: *App) !void {
     const parsed = app.staging orelse return;
     if (parsed.hunks.len == 0) {
@@ -325,16 +416,44 @@ pub fn applyStagingSelection(app: *App) !void {
     // before the reload clamps the cursor, since it drives the message scope and
     // whether we auto-advance to the next change afterwards.
     const on_header = app.staging_cursor == hunk.start_line;
+    const sel: Selection = if (on_header) .{ .lo = 0, .hi = 0 } else selectionInHunk(app, hunk);
+
+    // An untracked file's first stage writes the picked lines as its content.
+    if (app.staging_untracked and !app.staging_staged_view)
+        return stageUntrackedSelection(app, parsed, hunk_index, on_header, sel);
+
+    // Unstaging part of a newly added file: its staged diff has no old side, so
+    // the usual reverse patch fails ("new file depends on old contents").
+    // Remove the selected lines from the index with a forward patch instead or,
+    // when every line is selected, take the whole hunk, which takes the file out
+    // of the index (untracked again) rather than leaving it there empty.
+    const new_file_unstage = app.staging_staged_view and !on_header and diff_mod.isNewFileDiff(app.staging_diff, parsed);
+    const whole = on_header or (new_file_unstage and diff_mod.selectionCoversAllChanges(app.staging_diff, parsed, hunk_index, sel.lo, sel.hi));
+    var reverse = app.staging_staged_view;
 
     // On the `@@` header line, stage the whole hunk; otherwise the lines.
-    const patch = if (on_header)
+    const patch = if (whole)
         try diff_mod.buildHunkPatch(app.allocator, app.staging_diff, parsed, hunk_index)
-    else blk: {
-        const lo_abs = @min(app.staging_anchor orelse app.staging_cursor, app.staging_cursor);
-        const hi_abs = @max(app.staging_anchor orelse app.staging_cursor, app.staging_cursor);
-        const body_first = hunk.start_line + 1;
-        const lo = (@max(lo_abs, body_first)) - body_first;
-        const hi = (@min(hi_abs, hunk.end_line - 1)) - body_first;
+    else if (new_file_unstage) blk: {
+        reverse = false;
+        break :blk diff_mod.buildNewFileDiscardPatch(app.allocator, app.staging_diff, parsed, hunk_index, sel.lo, sel.hi) catch |err| switch (err) {
+            error.EmptySelection => {
+                try app.setMessage("selection contains no change", .{});
+                return;
+            },
+            error.NoNewlineHunk => {
+                try app.setMessage("unstage the whole hunk for no-newline changes (enter on @@)", .{});
+                return;
+            },
+            error.InvalidHunk => {
+                try app.setMessage("could not build patch for this hunk", .{});
+                return;
+            },
+            else => return err,
+        };
+    } else blk: {
+        const lo = sel.lo;
+        const hi = sel.hi;
         break :blk diff_mod.buildLinePatch(app.allocator, app.staging_diff, parsed, hunk_index, lo, hi, app.staging_staged_view) catch |err| switch (err) {
             error.EmptySelection => {
                 try app.setMessage("selection contains no change", .{});
@@ -353,7 +472,7 @@ pub fn applyStagingSelection(app: *App) !void {
     };
     defer app.allocator.free(patch);
 
-    var result = try app.git.applyPatch(patch, app.staging_staged_view);
+    var result = try app.git.applyPatch(patch, reverse);
     defer result.deinit(app.allocator);
     if (!result.ok()) {
         const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
@@ -395,6 +514,11 @@ pub fn discardStagingSelection(app: *App) !void {
     };
     const hunk = parsed.hunks[hunk_index];
     const whole_hunk = app.staging_cursor == hunk.start_line;
+    // An untracked file's only hunk is all of it: discarding that deletes the
+    // file, and git keeps no copy of untracked content. Leave that to the Files
+    // panel's discard menu.
+    if (app.staging_untracked and whole_hunk)
+        return app.setMessage("this would delete the untracked file; use d in the Files panel", .{});
 
     // The discard patch is oriented against the current file state (the working
     // tree on the unstaged side, the index on the staged side), which already
@@ -509,6 +633,7 @@ pub fn clearStaging(app: *App) void {
     app.staging_path = &.{};
     app.staging_active = false;
     app.staging_staged_view = false;
+    app.staging_untracked = false;
     app.staging_cursor = 0;
     app.staging_anchor = null;
 }

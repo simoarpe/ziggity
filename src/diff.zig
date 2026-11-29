@@ -237,6 +237,89 @@ pub fn buildLinePatch(
     return patch.toOwnedSlice();
 }
 
+/// Whether the body lines `sel_first..sel_last` of a hunk cover every change
+/// line (`+`/`-`) in it, i.e. selecting them is the same as taking the whole
+/// hunk.
+pub fn selectionCoversAllChanges(diff: []const u8, parsed: ParsedDiff, hunk_index: usize, sel_first: usize, sel_last: usize) bool {
+    if (hunk_index >= parsed.hunks.len) return false;
+    const hunk = parsed.hunks[hunk_index];
+    const hunk_text = diff[hunk.start..hunk.end];
+    const nl = std.mem.indexOfScalar(u8, hunk_text, '\n') orelse return false;
+    var lines = std.mem.splitScalar(u8, hunk_text[nl + 1 ..], '\n');
+    var j: usize = 0;
+    while (lines.next()) |line| : (j += 1) {
+        if (line.len == 0) break;
+        if ((line[0] == '+' or line[0] == '-') and (j < sel_first or j > sel_last)) return false;
+    }
+    return true;
+}
+
+/// The text of the selected added lines of a new file's hunk (body lines
+/// `sel_first..sel_last`), in order: what the file holds if only those lines
+/// are kept. Each line keeps its newline, except a selected last line that git
+/// marks `\ No newline at end of file`. Unlike a partial patch, plain content
+/// has no trouble with that marker.
+pub fn selectedAddedContent(allocator: std.mem.Allocator, diff: []const u8, parsed: ParsedDiff, hunk_index: usize, sel_first: usize, sel_last: usize) ![]u8 {
+    if (hunk_index >= parsed.hunks.len) return error.InvalidHunk;
+    const hunk = parsed.hunks[hunk_index];
+    const hunk_text = diff[hunk.start..hunk.end];
+    const nl = std.mem.indexOfScalar(u8, hunk_text, '\n') orelse return error.InvalidHunk;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var took_previous = false; // whether the line before a `\` marker was kept
+    var any = false;
+    var lines = std.mem.splitScalar(u8, hunk_text[nl + 1 ..], '\n');
+    var j: usize = 0;
+    while (lines.next()) |line| : (j += 1) {
+        if (line.len == 0) break; // trailing element after the final newline
+        switch (line[0]) {
+            '+' => {
+                took_previous = j >= sel_first and j <= sel_last;
+                if (took_previous) {
+                    any = true;
+                    try out.appendSlice(allocator, line[1..]);
+                    try out.append(allocator, '\n');
+                }
+            },
+            '\\' => if (took_previous) {
+                _ = out.pop(); // the kept last line has no newline in the file
+            },
+            // A new file's hunk is all additions.
+            else => return error.InvalidHunk,
+        }
+    }
+    if (!any) return error.EmptySelection;
+    return out.toOwnedSlice(allocator);
+}
+
+/// A creation patch holding only the selected added lines of a new file's
+/// hunk (see `selectedAddedContent`), for the first partial stage of an
+/// untracked file: applied with `git apply --cached`, it makes the file's index
+/// entry exactly those lines. The header's `new file mode` carries over (so an
+/// executable stays one); its `index` line is dropped, since its hash names the
+/// whole file. Unlike `buildLinePatch` it handles git's `\ No newline at end
+/// of file` marker: the marker follows the last line only when that line is
+/// the file's real last line.
+pub fn buildNewFilePartialPatch(allocator: std.mem.Allocator, diff: []const u8, parsed: ParsedDiff, hunk_index: usize, sel_first: usize, sel_last: usize) ![]u8 {
+    const content = try selectedAddedContent(allocator, diff, parsed, hunk_index, sel_first, sel_last);
+    defer allocator.free(content);
+    var patch: std.Io.Writer.Allocating = .init(allocator);
+    errdefer patch.deinit();
+    const w = &patch.writer;
+    var header = std.mem.splitScalar(u8, diff[0..parsed.header_end], '\n');
+    while (header.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "index ")) continue;
+        try w.print("{s}\n", .{line});
+    }
+    const ends_with_newline = content[content.len - 1] == '\n';
+    const body = if (ends_with_newline) content[0 .. content.len - 1] else content;
+    try w.print("@@ -0,0 +1,{d} @@\n", .{std.mem.count(u8, body, "\n") + 1});
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| try w.print("+{s}\n", .{line});
+    if (!ends_with_newline) try w.writeAll("\\ No newline at end of file\n");
+    return patch.toOwnedSlice();
+}
+
 /// Whether `diff`'s header describes a newly added file (`new file mode` /
 /// `--- /dev/null`). Such a diff has no old side, so a partial discard cannot be
 /// expressed as a reverse patch (see `buildNewFileDiscardPatch`).
@@ -762,4 +845,51 @@ test "newFileLineAt maps diff lines to new-file lines" {
     const c = "@@@ -1,2 -1,2 +5,3 @@@\n  ctx\n- gone\n++both\n";
     try std.testing.expectEqual(@as(?usize, 6), newFileLineAt(c, 2));
     try std.testing.expectEqual(@as(?usize, 6), newFileLineAt(c, 3));
+}
+
+test "selection helpers for a new file's hunk" {
+    const a = std.testing.allocator;
+    const diff =
+        \\diff --git a/n.txt b/n.txt
+        \\new file mode 100755
+        \\--- /dev/null
+        \\+++ b/n.txt
+        \\@@ -0,0 +1,3 @@
+        \\+one
+        \\+two
+        \\+last
+        \\\ No newline at end of file
+        \\
+    ;
+    var parsed = try parse(a, diff);
+    defer parsed.deinit(a);
+    try std.testing.expect(selectionCoversAllChanges(diff, parsed, 0, 0, 2));
+    try std.testing.expect(selectionCoversAllChanges(diff, parsed, 0, 0, 3)); // the marker line too
+    try std.testing.expect(!selectionCoversAllChanges(diff, parsed, 0, 1, 2));
+
+    const first_two = try selectedAddedContent(a, diff, parsed, 0, 0, 1);
+    defer a.free(first_two);
+    try std.testing.expectEqualStrings("one\ntwo\n", first_two);
+    // The last line keeps having no newline.
+    const last = try selectedAddedContent(a, diff, parsed, 0, 2, 2);
+    defer a.free(last);
+    try std.testing.expectEqualStrings("last", last);
+    try std.testing.expectError(error.EmptySelection, selectedAddedContent(a, diff, parsed, 0, 3, 3));
+
+    // The creation patch keeps the mode, drops the whole-file index line, and
+    // carries the no-newline marker only after the real last line.
+    const mid = try buildNewFilePartialPatch(a, diff, parsed, 0, 1, 1);
+    defer a.free(mid);
+    try std.testing.expectEqualStrings(
+        \\diff --git a/n.txt b/n.txt
+        \\new file mode 100755
+        \\--- /dev/null
+        \\+++ b/n.txt
+        \\@@ -0,0 +1,1 @@
+        \\+two
+        \\
+    , mid);
+    const tail = try buildNewFilePartialPatch(a, diff, parsed, 0, 1, 2);
+    defer a.free(tail);
+    try std.testing.expect(std.mem.endsWith(u8, tail, "@@ -0,0 +1,2 @@\n+two\n+last\n\\ No newline at end of file\n"));
 }
