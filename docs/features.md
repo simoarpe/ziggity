@@ -199,7 +199,8 @@ The animation itself is in the [README](../README.md).
   single lines (`v` for a range) or whole hunks (`tab` switches the unstaged
   and staged sides; `\` toggles the split view, see
   [Staging layout](configuration.md#staging-layout-staging_split)). `d`
-  discards the selected line(s) or hunk instead of staging them.
+  discards the selected line(s) or hunk instead of staging them, at once by
+  default; set `skip_confirm.discard_selection = false` to be asked first.
 - Directory tree view (`` ` ``) for working tree files **and** a commit's or
   branch's file list: a `/` root, collapsible folders (`enter`), single child
   chains compressed to `a/b/c`. Selecting a folder shows the combined diff

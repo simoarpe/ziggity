@@ -323,6 +323,58 @@ pub const Confirmation = enum {
     /// branch onto its upstream, discarding local commits and uncommitted tracked
     /// changes. Recoverable via the reflog, but destructive enough to confirm.
     pull_reset_upstream,
+    /// `d` in the staging view or the side-by-side review: discard the selected
+    /// lines or hunk. Opt-in (`skip_confirm.discard_selection = false`); the
+    /// patch is captured in `confirm_target` when the prompt opens.
+    discard_selection,
+    /// `d` on the Stash panel. Opt-in (`skip_confirm.drop_stash = false`); the
+    /// entries are captured in `confirm_target`.
+    drop_stash,
+    /// A hard reset from the reset menu while the tree has changes it would
+    /// throw away. Opt-in (`skip_confirm.reset_hard = false`); the target ref is
+    /// captured in `confirm_target`.
+    reset_hard,
+};
+
+/// What a pending confirmation acts on, for the prompts whose target must not
+/// move while they are open. The target is captured when the prompt opens, so a
+/// background refresh (an external edit reloading the staging diff, a stash made
+/// elsewhere, a commits reload) cannot point `y` at something other than what
+/// the prompt describes. Owned by the App allocator.
+pub const ConfirmTarget = union(enum) {
+    none,
+    discard: Discard,
+    drop_stash: struct { entries: []model.StashEntry, from_range: bool },
+    reset_hard: struct { ref: []u8, label: []u8 },
+
+    pub const Discard = struct {
+        /// The patch to reverse-apply (or forward-apply, see `forward`).
+        patch: []const u8,
+        /// Which view raised it: the staging view or the side-by-side review.
+        origin: enum { staging, review },
+        /// The staged side: the change goes from the index and the working tree.
+        staged: bool,
+        /// A whole hunk (vs selected lines), for the message and the cursor.
+        whole_hunk: bool,
+        /// A partial discard of a new file applies a forward patch.
+        forward: bool,
+    };
+
+    pub fn deinit(self: *ConfirmTarget, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .none => {},
+            .discard => |d| allocator.free(d.patch),
+            .drop_stash => |d| {
+                for (d.entries) |*e| e.deinit(allocator);
+                allocator.free(d.entries);
+            },
+            .reset_hard => |r| {
+                allocator.free(r.ref);
+                allocator.free(r.label);
+            },
+        }
+        self.* = .none;
+    }
 };
 
 /// What to re-run after the user confirms deleting a stale git lock file. Only
@@ -1690,8 +1742,9 @@ pub const Mutation = union(enum) {
     stash_keep: ?[]const u8,
     stash_apply: usize,
     stash_pop: usize,
-    stash_drop: usize,
-    stash_drop_many: []const usize,
+    /// Drop these stash entries. Each carries the commit it named when selected,
+    /// and the drop refuses (dropping none) if a position no longer matches.
+    stash_drop: []const git_mod.Git.StashTarget,
     rename_stash: struct { index: usize, hash: []const u8, message: []const u8 },
     undo,
     merge: []const u8,
@@ -1787,8 +1840,7 @@ pub const Mutation = union(enum) {
             },
             .stash_apply => |idx| wgit.stashApply(idx),
             .stash_pop => |idx| wgit.stashPop(idx),
-            .stash_drop => |idx| wgit.stashDrop(idx),
-            .stash_drop_many => |indices| wgit.stashDropMany(indices),
+            .stash_drop => |targets| wgit.stashDropVerified(targets),
             .rename_stash => |x| wgit.renameStash(x.index, x.hash, x.message),
             .undo => wgit.undoLastOperation(),
             .merge => |b| wgit.mergeBranch(b),
@@ -1863,8 +1915,7 @@ pub const Mutation = union(enum) {
             .stash_keep => |m| .{ .stash_keep = try dupeOptStr(gpa, m) },
             .stash_apply => |idx| .{ .stash_apply = idx },
             .stash_pop => |idx| .{ .stash_pop = idx },
-            .stash_drop => |idx| .{ .stash_drop = idx },
-            .stash_drop_many => |indices| .{ .stash_drop_many = try gpa.dupe(usize, indices) },
+            .stash_drop => |targets| .{ .stash_drop = try dupeStashTargets(gpa, targets) },
             .rename_stash => |x| .{ .rename_stash = .{ .index = x.index, .hash = try gpa.dupe(u8, x.hash), .message = try gpa.dupe(u8, x.message) } },
             .undo => .undo,
             .merge => |b| .{ .merge = try gpa.dupe(u8, b) },
@@ -1883,7 +1934,12 @@ pub const Mutation = union(enum) {
             .apply_custom_patch => |x| .{ .apply_custom_patch = .{ .patch = try gpa.dupe(u8, x.patch), .reverse = x.reverse } },
             .remove_patch_from_commit => |x| .{ .remove_patch_from_commit = .{ .base_ref = try gpa.dupe(u8, x.base_ref), .todo = try gpa.dupe(u8, x.todo), .patch = try gpa.dupe(u8, x.patch) } },
             .rebase_todo => |x| .{ .rebase_todo = .{ .base_ref = try gpa.dupe(u8, x.base_ref), .todo = try gpa.dupe(u8, x.todo), .message = if (x.message) |m| try gpa.dupe(u8, m) else null } },
-            .stage_batch => |b| .{ .stage_batch = .{ .all = b.all, .add = try dupeStrList(gpa, b.add), .reset = try dupeStrList(gpa, b.reset) } },
+            .stage_batch => |b| blk: {
+                // Two owned lists: free the first if copying the second fails.
+                const add = try dupeStrList(gpa, b.add);
+                errdefer freeStrList(gpa, add);
+                break :blk .{ .stage_batch = .{ .all = b.all, .add = add, .reset = try dupeStrList(gpa, b.reset) } };
+            },
         };
     }
 
@@ -1917,7 +1973,7 @@ pub const Mutation = union(enum) {
                 gpa.free(x.path);
                 freeOptStr(gpa, x.message);
             },
-            .stash_drop_many => |indices| gpa.free(indices),
+            .stash_drop => |targets| freeStashTargets(gpa, targets),
             .rename_stash => |x| {
                 gpa.free(x.hash);
                 gpa.free(x.message);
@@ -1979,7 +2035,7 @@ pub const Mutation = union(enum) {
                 freeStrList(gpa, b.add);
                 freeStrList(gpa, b.reset);
             },
-            .amend, .undo, .fast_forward_current, .bisect_skip, .bisect_reset, .amend_continue_rebase, .submodule_bulk, .stash_apply, .stash_pop, .stash_drop => {},
+            .amend, .undo, .fast_forward_current, .bisect_skip, .bisect_reset, .amend_continue_rebase, .submodule_bulk, .stash_apply, .stash_pop => {},
         }
     }
 
@@ -1992,6 +2048,22 @@ pub const Mutation = union(enum) {
         }
         while (n < items.len) : (n += 1) out[n] = try gpa.dupe(u8, items[n]);
         return out;
+    }
+
+    fn dupeStashTargets(gpa: std.mem.Allocator, targets: []const git_mod.Git.StashTarget) ![]const git_mod.Git.StashTarget {
+        const out = try gpa.alloc(git_mod.Git.StashTarget, targets.len);
+        var n: usize = 0;
+        errdefer {
+            for (out[0..n]) |t| gpa.free(t.hash);
+            gpa.free(out);
+        }
+        while (n < targets.len) : (n += 1) out[n] = .{ .index = targets[n].index, .hash = try gpa.dupe(u8, targets[n].hash) };
+        return out;
+    }
+
+    fn freeStashTargets(gpa: std.mem.Allocator, targets: []const git_mod.Git.StashTarget) void {
+        for (targets) |t| gpa.free(t.hash);
+        gpa.free(targets);
     }
 
     fn dupeOptStr(gpa: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
@@ -4220,6 +4292,15 @@ pub const App = struct {
     paste_menu_items: [3]MenuItem = undefined,
     paste_menu_edit_label_buf: [96]u8 = undefined,
     pending_confirmation: ?Confirmation = null,
+    /// The captured target of a pending `discard_selection`, `drop_stash`, or
+    /// `reset_hard` prompt (see `ConfirmTarget`). Replaced by `setConfirmTarget`,
+    /// consumed by `confirmPendingAction`, freed on decline and at deinit.
+    confirm_target: ConfirmTarget = .none,
+    /// A confirmation prompt is open over the side-by-side review. The review
+    /// stays the mode (drawn behind the popup, so the boxed hunk stays in view)
+    /// and routes its keys to the prompt. Cleared when the prompt closes and
+    /// whenever the review opens, so a stale prompt can never answer for it.
+    confirm_over_review: bool = false,
     // ctrl+r recent-repository switcher (mode `.recent_repos`): a scrollable,
     // mouse-interactive overlay modeled on the commit-graph viewer. `recent_repos`
     // holds one absolute path per entry; `recent_rows` the matching aligned
@@ -4529,6 +4610,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        self.confirm_target.deinit(self.allocator);
         staging_mod.clearStagePending(self);
         self.stage_pending.deinit(self.allocator);
         rebaseplan_mod.free(self);
@@ -5130,6 +5212,7 @@ pub const App = struct {
             return;
         }
         if (self.mode == .diff_review) {
+            if (self.confirm_over_review) return self.handleConfirmationKey(key);
             try self.handleDiffReviewKey(key);
             return;
         }
@@ -5751,6 +5834,9 @@ pub const App = struct {
         // The side-by-side review scrolls the diff with the wheel, like the Diff
         // panel does in normal mode.
         if (self.mode == .diff_review) {
+            // A prompt over the review is modal: a click would move the hunk box
+            // off the hunk the prompt (and `y`) is about.
+            if (self.confirm_over_review) return true;
             const c: u16 = if (mouse.col < 0) 0 else @intCast(mouse.col);
             const rw: u16 = if (mouse.row < 0) 0 else @intCast(mouse.row);
             switch (mouse.type) {
@@ -8557,6 +8643,26 @@ pub const App = struct {
                 const n = self.data.ahead orelse 0;
                 break :blk std.fmt.bufPrint(buf, "Discard {d} local commit(s) and all uncommitted changes, resetting {s} to {s}? (recoverable via git reflog)", .{ n, self.data.current_branch, upstream }) catch "Reset to upstream, discarding local commits and changes?";
             },
+            .discard_selection => switch (self.confirm_target) {
+                .discard => |d| blk: {
+                    const what = if (d.whole_hunk) "this hunk" else "the selected lines";
+                    const from = if (d.staged) "the index and the working tree" else "the working tree";
+                    break :blk std.fmt.bufPrint(buf, "Discard {s} from {s}? This cannot be undone.", .{ what, from }) catch "Discard this change? This cannot be undone.";
+                },
+                else => "Discard this change? This cannot be undone.",
+            },
+            .drop_stash => switch (self.confirm_target) {
+                .drop_stash => |d| blk: {
+                    if (d.entries.len == 1)
+                        break :blk std.fmt.bufPrint(buf, "Drop {s} ({s})? This cannot be undone.", .{ d.entries[0].selector, d.entries[0].message }) catch "Drop the selected stash entry? This cannot be undone.";
+                    break :blk std.fmt.bufPrint(buf, "Drop {d} stash entries? This cannot be undone.", .{d.entries.len}) catch "Drop the selected stash entries? This cannot be undone.";
+                },
+                else => "Drop the selected stash entry? This cannot be undone.",
+            },
+            .reset_hard => switch (self.confirm_target) {
+                .reset_hard => |r| std.fmt.bufPrint(buf, "Hard reset to {s}? Your uncommitted changes, staged and unstaged, are discarded and cannot be recovered.", .{r.label}) catch "Hard reset? Your uncommitted changes are discarded and cannot be recovered.",
+                else => "Hard reset? Your uncommitted changes are discarded and cannot be recovered.",
+            },
         };
     }
 
@@ -8933,10 +9039,12 @@ pub const App = struct {
         self.clearReviewSelection();
         self.review_pending_scroll = true;
         self.mode = .diff_review;
+        self.confirm_over_review = false;
     }
 
     /// Leave the side-by-side review, restoring the Diff panel's scroll.
     fn closeDiffReview(self: *App) void {
+        self.confirm_over_review = false;
         self.clearReviewWholeFile();
         self.clearReviewSelection();
         self.mode = .normal;
@@ -9109,8 +9217,9 @@ pub const App = struct {
     /// `d` in the review: discard the whole hunk the cursor is on. From staging it
     /// applies to the active side (and the review refreshes in place); from a
     /// working-tree file's review it discards from the working tree and returns to
-    /// the Diff panel. Immediate, like the staging view's `d` — the highlighted
-    /// hunk is the deliberate target.
+    /// the Diff panel. Immediate by default, like the staging view's `d` (the
+    /// highlighted hunk is the deliberate target); with
+    /// `skip_confirm.discard_selection = false` it asks first.
     fn discardReviewHunk(self: *App) !void {
         if (self.foregroundBusy()) return self.setMessage("operation in progress...", .{});
         self.clearReviewSelection(); // the diff reloads, so a selection would be stale
@@ -9146,9 +9255,30 @@ pub const App = struct {
         defer parsed.deinit(self.allocator);
         if (hi >= parsed.hunks.len) return self.setMessage("no hunk to discard", .{});
         const patch = diff_mod.buildHunkPatch(self.allocator, clean, parsed, hi) catch return self.setMessage("could not build the patch", .{});
-        defer self.allocator.free(patch);
-
         const staged = self.staging_active and self.staging_staged_view;
+
+        if (!self.shouldSkipConfirm(.discard_selection)) {
+            // Opt-in prompt: it owns the patch from here, so a reload of the diff
+            // while it is open cannot change what `y` discards. Raised from the
+            // review, it draws over it (see `confirm_over_review`).
+            self.setConfirmTarget(.{ .discard = .{ .patch = patch, .origin = .review, .staged = staged, .whole_hunk = true, .forward = false } });
+            return self.requestConfirmation(.discard_selection, "confirm discard hunk", .{});
+        }
+        defer self.allocator.free(patch);
+        return self.applyReviewDiscard(patch, staged);
+    }
+
+    /// `y` on the review's discard prompt. The review may have closed while the
+    /// prompt was open (a background refresh emptied it); then nothing happens.
+    fn confirmReviewDiscard(self: *App, d: ConfirmTarget.Discard) !void {
+        if (self.mode != .diff_review) return self.setMessage("the review closed; nothing was discarded", .{});
+        if (self.foregroundBusy()) return self.setMessage("operation in progress...", .{});
+        return self.applyReviewDiscard(d.patch, d.staged);
+    }
+
+    /// Apply a review hunk discard built by `discardReviewHunk` and refresh the
+    /// review in place (closing it once no hunk is left).
+    fn applyReviewDiscard(self: *App, patch: []const u8, staged: bool) !void {
         var result = try self.git.discardStagingPatch(patch, staged);
         defer result.deinit(self.allocator);
         if (!result.ok()) {
@@ -11882,7 +12012,7 @@ pub const App = struct {
                         try self.setMessage("no remote branch selected", .{});
                         return;
                     };
-                    return self.runMutationScoped(try self.git.resetTo(b.name, mode), Refresh.checkout, "reset to {s}", .{b.name});
+                    return self.resetToRef(b.name, b.name, mode);
                 }
                 // The Tags tab resets to the selected tag's ref.
                 if (self.focus == .branches and self.branches_tab == .tags) {
@@ -11890,7 +12020,7 @@ pub const App = struct {
                         try self.setMessage("no tag selected", .{});
                         return;
                     };
-                    return self.runMutationScoped(try self.git.resetTo(tag.name, mode), Refresh.checkout, "reset to {s}", .{tag.name});
+                    return self.resetToRef(tag.name, tag.name, mode);
                 }
                 // The local Branches tab resets to the selected branch ref.
                 if (self.focus == .branches and self.branches_tab == .local) {
@@ -11898,13 +12028,13 @@ pub const App = struct {
                         try self.setMessage("no branch selected", .{});
                         return;
                     };
-                    return self.runMutationScoped(try self.git.resetTo(b.name, mode), Refresh.checkout, "reset to {s}", .{b.name});
+                    return self.resetToRef(b.name, b.name, mode);
                 }
                 const commit = self.selectedCommit() orelse {
                     try self.setMessage("no commit selected", .{});
                     return;
                 };
-                return self.runMutationScoped(try self.git.resetTo(commit.hash, mode), Refresh.checkout, "reset to {s}", .{commit.short_hash});
+                return self.resetToRef(commit.hash, commit.short_hash, mode);
             },
             .take_ours, .take_theirs => {
                 const file = self.selectedFile() orelse {
@@ -12229,6 +12359,34 @@ pub const App = struct {
         return self.requestConfirmation(.discard_all, "confirm discard all changes", .{});
     }
 
+    /// Reset HEAD to `ref` from the reset menu (`label` names it in messages).
+    /// Runs at once, as it always has, except a hard reset with the opt-in
+    /// prompt on (`skip_confirm.reset_hard = false`) while the tree holds
+    /// changes the reset would throw away: then it asks first.
+    fn resetToRef(self: *App, ref: []const u8, label: []const u8, mode: git_mod.Git.ResetMode) !void {
+        if (mode == .hard and !self.shouldSkipConfirm(.reset_hard) and self.hardResetWouldDiscard()) {
+            // Capture the target: a commits reload while the prompt is open
+            // must not move what `y` resets to.
+            const ref_copy = try self.allocator.dupe(u8, ref);
+            errdefer self.allocator.free(ref_copy);
+            const label_copy = try self.allocator.dupe(u8, label);
+            self.setConfirmTarget(.{ .reset_hard = .{ .ref = ref_copy, .label = label_copy } });
+            return self.requestConfirmation(.reset_hard, "confirm hard reset to {s}", .{label});
+        }
+        return self.runMutationScoped(try self.git.resetTo(ref, mode), Refresh.checkout, "reset to {s}", .{label});
+    }
+
+    /// Whether a hard reset would throw away uncommitted work: any change git
+    /// tracks, staged or unstaged (a staged new file is deleted by the reset).
+    /// Untracked files are left alone by the reset, so they do not count. Read
+    /// from the Files model, so it is as fresh as the last refresh.
+    fn hardResetWouldDiscard(self: *const App) bool {
+        for (self.data.files) |file| {
+            if (file.short_status[0] != '?') return true;
+        }
+        return false;
+    }
+
     /// Undo the last history operation by resetting HEAD to its prior reflog
     /// position. Refused while an operation is in progress or when there are
     /// tracked changes (which a hard reset would discard).
@@ -12318,8 +12476,9 @@ pub const App = struct {
             return;
         }
         if (self.isDialogCloseKey(key) or key.matches('n', .{})) {
-            self.mode = .normal;
+            self.leaveConfirmation();
             self.pending_confirmation = null;
+            self.confirm_target.deinit(self.allocator); // nothing will act on it
             // Drop any lock-recovery state if this was the lock prompt.
             self.clearLockRecovery();
             // Keep a declined dead entry: just drop the pending path.
@@ -12352,10 +12511,10 @@ pub const App = struct {
 
     fn confirmPendingAction(self: *App) !void {
         const pending = self.pending_confirmation orelse {
-            self.mode = .normal;
+            self.leaveConfirmation();
             return;
         };
-        self.mode = .normal;
+        self.leaveConfirmation();
         self.pending_confirmation = null;
         switch (pending) {
             .discard_all => return self.runMutationFiles(try self.git.discardAll(), "discarded all changes", .{}),
@@ -12531,13 +12690,67 @@ pub const App = struct {
                 };
                 return self.runMutationScoped(try self.git.resetTo(upstream, .hard), Refresh.checkout, "reset {s} to {s}", .{ self.data.current_branch, upstream });
             },
+            // The opt-in prompts act on the target captured when they opened.
+            .discard_selection => {
+                var target = self.takeConfirmTarget();
+                defer target.deinit(self.allocator);
+                const d = switch (target) {
+                    .discard => |d| d,
+                    else => return,
+                };
+                return switch (d.origin) {
+                    .staging => staging_mod.confirmStagingDiscard(self, d),
+                    .review => self.confirmReviewDiscard(d),
+                };
+            },
+            .drop_stash => {
+                var target = self.takeConfirmTarget();
+                defer target.deinit(self.allocator);
+                const d = switch (target) {
+                    .drop_stash => |d| d,
+                    else => return,
+                };
+                return stash_mod.requestStashDrop(self, d.entries, d.from_range);
+            },
+            .reset_hard => {
+                var target = self.takeConfirmTarget();
+                defer target.deinit(self.allocator);
+                const r = switch (target) {
+                    .reset_hard => |r| r,
+                    else => return,
+                };
+                return self.runMutationScoped(try self.git.resetTo(r.ref, .hard), Refresh.checkout, "reset to {s}", .{r.label});
+            },
         }
+    }
+
+    /// Close a confirmation prompt. One raised over the side-by-side review
+    /// returns to the review (which stayed the mode behind the popup); every
+    /// other prompt returns to normal, as before.
+    fn leaveConfirmation(self: *App) void {
+        self.confirm_over_review = false;
+        if (self.mode != .diff_review) self.mode = .normal;
+    }
+
+    /// Replace the captured target of the prompt about to open, freeing any
+    /// earlier one (a prompt replaced by another, say a lock prompt, may have
+    /// left its target behind).
+    pub fn setConfirmTarget(self: *App, target: ConfirmTarget) void {
+        self.confirm_target.deinit(self.allocator);
+        self.confirm_target = target;
+    }
+
+    /// Hand the captured target to the caller, who frees it.
+    fn takeConfirmTarget(self: *App) ConfirmTarget {
+        const target = self.confirm_target;
+        self.confirm_target = .none;
+        return target;
     }
 
     /// Whether the confirm-before prompt for `kind` is disabled in config. Field
     /// names in `ConfirmSkips` match the `Confirmation` tags, so the lookup is a
     /// direct comptime `@field`.
-    fn shouldSkipConfirm(self: *const App, kind: Confirmation) bool {
+    pub fn shouldSkipConfirm(self: *const App, kind: Confirmation) bool {
         return switch (kind) {
             inline else => |k| @field(self.config.skip_confirm, @tagName(k)),
         };
@@ -12553,7 +12766,9 @@ pub const App = struct {
         self.confirm_hscroll = 0;
 
         if (self.shouldSkipConfirm(kind)) return self.confirmPendingAction();
-        self.mode = .confirmation;
+        // Raised from the side-by-side review: keep the review as the mode and
+        // draw the prompt over it, so what is being confirmed stays in view.
+        if (self.mode == .diff_review) self.confirm_over_review = true else self.mode = .confirmation;
         try self.setMessage(prompt_fmt, prompt_args);
     }
 
@@ -13547,6 +13762,9 @@ pub const App = struct {
         errdefer job.deinit(page_alloc);
         const msg = try std.fmt.allocPrint(page_alloc, success_fmt, args);
         errdefer page_alloc.free(msg);
+        // Before handing `job`/`msg` to self: a failure after that point would
+        // run the errdefers above on memory self now owns.
+        try self.setMessage("{s}...", .{meta.gerund});
         if (meta.command.len > 0) self.git.recordRaw(meta.command);
 
         if (self.mutation_requested) |old| old.deinit(page_alloc);
@@ -13558,7 +13776,6 @@ pub const App = struct {
         self.mutation_refresh = meta.refresh;
         self.mutation_gerund = meta.gerund;
         self.spinner_frame = 0;
-        try self.setMessage("{s}...", .{meta.gerund});
     }
 
     /// TUI loop hook: claim the queued mutation to run off-thread.
@@ -13712,8 +13929,11 @@ pub const App = struct {
     }
 
     pub fn setMessage(self: *App, comptime fmt: []const u8, args: anytype) !void {
+        // Format first: freeing the old message before a failed allocation would
+        // leave `message` dangling, and the next call would free it again.
+        const message = try std.fmt.allocPrint(self.allocator, fmt, args);
         self.allocator.free(self.message);
-        self.message = try std.fmt.allocPrint(self.allocator, fmt, args);
+        self.message = message;
         // A new log line invalidates any selection over the old one.
         self.footer_sel_active = false;
         self.footer_sel_dragged = false;
@@ -19040,13 +19260,389 @@ test "stash panel apply pop and drop queue off-thread mutations" {
     try std.testing.expect(app.foregroundBusy());
     try std.testing.expect(!app.rangeActive());
     switch (app.mutation_requested.?) {
-        .stash_drop_many => |indices| {
-            try std.testing.expectEqual(@as(usize, 2), indices.len);
-            try std.testing.expectEqual(@as(usize, 0), indices[0]);
-            try std.testing.expectEqual(@as(usize, 1), indices[1]);
+        .stash_drop => |targets| {
+            try std.testing.expectEqual(@as(usize, 2), targets.len);
+            try std.testing.expectEqual(@as(usize, 0), targets[0].index);
+            try std.testing.expectEqualStrings("0000", targets[0].hash);
+            try std.testing.expectEqual(@as(usize, 1), targets[1].index);
+            try std.testing.expectEqualStrings("1111", targets[1].hash);
         },
         else => try std.testing.expect(false),
     }
+}
+
+test "opt-in stash drop prompt: asks only for drop, captures the entries" {
+    const allocator = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer deinitTestApp(&app);
+    defer app.git.command_log.deinit(allocator);
+    defer for (app.git.command_log.items) |e| allocator.free(e);
+    app.config.skip_confirm.drop_stash = false;
+
+    var stashes = [_]model.StashEntry{
+        .{ .selector = @constCast("stash@{0}"), .hash = @constCast("0000"), .time = @constCast("now"), .message = @constCast("top"), .index = 0 },
+        .{ .selector = @constCast("stash@{1}"), .hash = @constCast("1111"), .time = @constCast("now"), .message = @constCast("older"), .index = 1 },
+    };
+    app.data.stash = &stashes;
+    app.focus = .stash;
+    app.stash_index = 1;
+    var buf: [256]u8 = undefined;
+
+    // Apply and pop never ask, even with the drop prompt on.
+    try stash_mod.applySelectedStash(&app);
+    try std.testing.expect(app.pending_confirmation == null);
+    try std.testing.expect(app.mutation_requested.? == .stash_apply);
+    app.mutation_requested.?.deinit(page_alloc);
+    app.mutation_requested = null;
+
+    // A range drop asks first; declining keeps the range and queues nothing.
+    app.range_anchor = 0;
+    app.range_sticky = true;
+    app.range_key = app.activeListKey();
+    try stash_mod.dropSelectedStash(&app);
+    try std.testing.expectEqual(Confirmation.drop_stash, app.pending_confirmation.?);
+    try std.testing.expectEqual(Mode.confirmation, app.mode);
+    try std.testing.expectEqualStrings("Drop 2 stash entries? This cannot be undone.", app.confirmationText(&buf));
+    try std.testing.expect(!app.foregroundBusy());
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.confirm_target == .none);
+    try std.testing.expect(app.rangeActive());
+    try std.testing.expect(app.mutation_requested == null);
+
+    // Confirming drops the captured entries, each with its hash, and clears the range.
+    try stash_mod.dropSelectedStash(&app);
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(!app.rangeActive());
+    try std.testing.expect(app.confirm_target == .none);
+    switch (app.mutation_requested.?) {
+        .stash_drop => |targets| {
+            try std.testing.expectEqual(@as(usize, 2), targets.len);
+            try std.testing.expectEqualStrings("0000", targets[0].hash);
+            try std.testing.expectEqualStrings("1111", targets[1].hash);
+        },
+        else => try std.testing.expect(false),
+    }
+    try std.testing.expectEqualStrings("dropped 2 stash entries", app.mutation_msg);
+    app.mutation_requested.?.deinit(page_alloc);
+    app.mutation_requested = null;
+    page_alloc.free(app.mutation_msg);
+    app.mutation_msg = &.{};
+
+    // A single entry names itself in the prompt.
+    try stash_mod.dropSelectedStash(&app);
+    try std.testing.expectEqualStrings("Drop stash@{1} (older)? This cannot be undone.", app.confirmationText(&buf));
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expectEqualStrings("dropped stash@{1}", app.mutation_msg);
+}
+
+test "dropping or renaming a stash refuses when the list shifted since the selection" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf base > f.txt
+        \\git add f.txt
+        \\git commit -qm init
+        \\for entry in first second third; do
+        \\  printf '%s' "$entry" > f.txt
+        \\  git stash push -q -m "$entry"
+        \\done
+    );
+
+    var git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer git.deinit();
+    const before = try git.loadStash();
+    defer {
+        for (before) |*e| e.deinit(a);
+        a.free(before);
+    }
+    // stash@{1} is "second" when selected.
+    try std.testing.expect(std.mem.endsWith(u8, before[1].message, "second"));
+    const second: git_mod.Git.StashTarget = .{ .index = before[1].index, .hash = before[1].hash };
+
+    // Another terminal drops the top entry: stash@{1} now names "first".
+    try testRunSetup(a, tio, &env, dir_path, "git stash drop -q 'stash@{0}'");
+
+    var dropped = try git.stashDropVerified(&.{second});
+    defer dropped.deinit(a);
+    try std.testing.expect(!dropped.ok());
+    try std.testing.expect(std.mem.startsWith(u8, dropped.stderr, "The stash list changed"));
+    var renamed = try git.renameStash(second.index, second.hash, "renamed");
+    defer renamed.deinit(a);
+    try std.testing.expect(!renamed.ok());
+
+    // Nothing was dropped or renamed: "second" and "first" are both still there.
+    const after = try git.loadStash();
+    defer {
+        for (after) |*e| e.deinit(a);
+        a.free(after);
+    }
+    try std.testing.expectEqual(@as(usize, 2), after.len);
+    try std.testing.expect(std.mem.endsWith(u8, after[0].message, "second"));
+    try std.testing.expect(std.mem.endsWith(u8, after[1].message, "first"));
+
+    // At its current position the same entry drops normally.
+    var ok = try git.stashDropVerified(&.{.{ .index = 0, .hash = second.hash }});
+    defer ok.deinit(a);
+    try std.testing.expect(ok.ok());
+    const last = try git.loadStash();
+    defer {
+        for (last) |*e| e.deinit(a);
+        a.free(last);
+    }
+    try std.testing.expectEqual(@as(usize, 1), last.len);
+    try std.testing.expect(std.mem.endsWith(u8, last[0].message, "first"));
+}
+
+test "file names are literal pathspecs: staging or discarding file[1] leaves file1 alone" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf base > 'file[1]'
+        \\printf base > file1
+        \\git --literal-pathspecs add -- 'file[1]' file1
+        \\git commit -qm init
+        \\printf edit >> 'file[1]'
+        \\printf ' precious work' >> file1
+        \\printf new > 'new[1]'
+        \\printf 'keep me' > new1
+    );
+
+    var git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer git.deinit();
+
+    // As a glob, `file[1]` also matches `file1`: staging it must stage only it.
+    var staged = try git.stagePaths(&.{"file[1]"});
+    defer staged.deinit(a);
+    try std.testing.expect(staged.ok());
+    var after_stage = try git.exec(&.{ "diff", "--cached", "--name-only" });
+    defer after_stage.deinit(a);
+    try std.testing.expectEqualStrings("file[1]\n", after_stage.stdout);
+
+    // Unstaging it, with file1 staged as well, must leave file1 staged.
+    var staged1 = try git.stagePaths(&.{"file1"});
+    defer staged1.deinit(a);
+    var unstaged = try git.unstagePaths(&.{"file[1]"});
+    defer unstaged.deinit(a);
+    try std.testing.expect(unstaged.ok());
+    var after_unstage = try git.exec(&.{ "diff", "--cached", "--name-only" });
+    defer after_unstage.deinit(a);
+    try std.testing.expectEqualStrings("file1\n", after_unstage.stdout);
+
+    // The per-file diff (what the staging view parses and discards from) holds
+    // only the named file.
+    const diff = try git.rawFileDiff("file[1]", false, 3);
+    defer a.free(diff);
+    try std.testing.expect(std.mem.indexOf(u8, diff, "precious") == null);
+
+    // Discarding the tracked `file[1]` must not wipe file1's edit, and
+    // discarding the untracked `new[1]` must not delete new1.
+    var tracked_file: model.FileStatus = .{ .path = @constCast("file[1]"), .short_status = .{ ' ', 'M' }, .has_staged = false, .has_unstaged = true, .tracked = true, .added = false, .deleted = false, .conflict = false };
+    var d1 = try git.discardFile(tracked_file);
+    defer d1.deinit(a);
+    try std.testing.expect(d1.ok());
+    var untracked_file: model.FileStatus = .{ .path = @constCast("new[1]"), .short_status = .{ '?', '?' }, .has_staged = false, .has_unstaged = true, .tracked = false, .added = true, .deleted = false, .conflict = false };
+    var d2 = try git.discardFile(untracked_file);
+    defer d2.deinit(a);
+    try std.testing.expect(d2.ok());
+    _ = &tracked_file;
+    _ = &untracked_file;
+
+    const file1 = try git.readWorkingFile("file1");
+    defer a.free(file1);
+    try std.testing.expectEqualStrings("base precious work", file1);
+    const new1 = try git.readWorkingFile("new1");
+    defer a.free(new1);
+    try std.testing.expectEqualStrings("keep me", new1);
+    const discarded = try git.readWorkingFile("file[1]");
+    defer a.free(discarded);
+    try std.testing.expectEqualStrings("base", discarded);
+}
+
+test "opt-in hard reset prompt: only when the tree has changes, and acts on the captured target" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf one > f.txt
+        \\git add f.txt
+        \\git commit -qm one
+        \\printf two > f.txt
+        \\git commit -qam two
+    );
+
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    var buf: [256]u8 = undefined;
+
+    // Default (prompt off): a dirty hard reset runs at once, as it always has.
+    try testRunSetup(a, tio, &env, dir_path, "printf dirty > f.txt");
+    try app.refreshFiles();
+    try app.resetToRef("HEAD", "HEAD", .hard);
+    try std.testing.expect(app.pending_confirmation == null);
+    const reset_now = try app.git.readWorkingFile("f.txt");
+    defer a.free(reset_now);
+    try std.testing.expectEqualStrings("two", reset_now);
+
+    app.config.skip_confirm.reset_hard = false;
+
+    // Prompt on, but nothing to lose (clean, or only untracked files): no prompt.
+    try testRunSetup(a, tio, &env, dir_path, "printf u > untracked.txt");
+    try app.refreshFiles();
+    try app.resetToRef("HEAD", "HEAD", .hard);
+    try std.testing.expect(app.pending_confirmation == null);
+
+    // A tracked change: soft and mixed still run at once; hard asks first.
+    try testRunSetup(a, tio, &env, dir_path, "printf dirty > f.txt");
+    try app.refreshFiles();
+    try app.resetToRef("HEAD", "HEAD", .mixed);
+    try std.testing.expect(app.pending_confirmation == null);
+    var target = try app.git.exec(&.{ "rev-parse", "HEAD~1" });
+    defer target.deinit(a);
+    const target_hash = std.mem.trim(u8, target.stdout, " \n");
+    try app.resetToRef(target_hash, "one", .hard);
+    try std.testing.expectEqual(Confirmation.reset_hard, app.pending_confirmation.?);
+    try std.testing.expectEqualStrings("Hard reset to one? Your uncommitted changes, staged and unstaged, are discarded and cannot be recovered.", app.confirmationText(&buf));
+
+    // Declining keeps the change and HEAD.
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expect(app.confirm_target == .none);
+    const kept = try app.git.readWorkingFile("f.txt");
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("dirty", kept);
+
+    // Confirming resets to the captured commit.
+    try app.resetToRef(target_hash, "one", .hard);
+    try app.handleKey(.{ .codepoint = 'y' });
+    var head = try app.git.exec(&.{ "rev-parse", "HEAD" });
+    defer head.deinit(a);
+    try std.testing.expectEqualStrings(target_hash, std.mem.trim(u8, head.stdout, " \n"));
+    const reset_file = try app.git.readWorkingFile("f.txt");
+    defer a.free(reset_file);
+    try std.testing.expectEqualStrings("one", reset_file);
+    // The untracked file survived every reset.
+    const untracked = try app.git.readWorkingFile("untracked.txt");
+    defer a.free(untracked);
+    try std.testing.expectEqualStrings("u", untracked);
+}
+
+test "setMessage keeps the previous message when formatting runs out of memory" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    try app.setMessage("before", .{});
+
+    const real = app.allocator;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    app.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, app.setMessage("after {d}", .{1}));
+    app.allocator = real;
+
+    // The old message is intact (freeing it first would leave it dangling, and
+    // this next call would free it a second time).
+    try std.testing.expectEqualStrings("before", app.message);
+    try app.setMessage("again", .{});
+}
+
+test "requestMutation queues nothing when setting its message runs out of memory" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+
+    const real = app.allocator;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    app.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, app.requestMutation(.undo, .{ .gerund = "undoing" }, "undone", .{}));
+    app.allocator = real;
+
+    // The job and its message were freed by their errdefers before the App
+    // took them, so nothing dangling is left queued.
+    try std.testing.expect(app.mutation_requested == null);
+    try std.testing.expectEqual(@as(usize, 0), app.mutation_msg.len);
+}
+
+test "queueStageOp leaves no pending entry or model change when it runs out of memory" {
+    const a = std.testing.allocator;
+    var files = [_]model.FileStatus{
+        .{ .path = @constCast("a.zig"), .short_status = .{ ' ', 'M' }, .has_staged = false, .has_unstaged = true, .tracked = true, .added = false, .deleted = false, .conflict = false },
+    };
+    var app = try testApp(a, &files);
+    defer deinitTestApp(&app);
+
+    const real = app.allocator;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = fail_index });
+        app.allocator = failing.allocator();
+        const result = staging_mod.queueStageOp(&app, "a.zig", true);
+        app.allocator = real;
+        if (result) |_| break else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), app.stage_pending.count());
+            try std.testing.expect(!files[0].has_staged);
+        }
+    }
+    try std.testing.expect(fail_index >= 2); // both the key copy and the insert failed once
+    try std.testing.expectEqual(@as(?bool, true), app.stage_pending.get("a.zig"));
+    try std.testing.expect(files[0].has_staged);
+}
+
+test "copying a multi-list mutation frees what it copied when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, dupeMultiListMutations, .{});
+}
+
+fn dupeMultiListMutations(allocator: std.mem.Allocator) !void {
+    const batch: Mutation = .{ .stage_batch = .{ .add = &.{ "a.zig", "b.zig" }, .reset = &.{"c.zig"} } };
+    const batch_copy = try batch.dupe(allocator);
+    batch_copy.deinit(allocator);
+    const drop: Mutation = .{ .stash_drop = &.{ .{ .index = 0, .hash = "aaa" }, .{ .index = 1, .hash = "bbb" } } };
+    const drop_copy = try drop.dupe(allocator);
+    drop_copy.deinit(allocator);
 }
 
 test "stash create completion reports no-op stash output plainly" {
@@ -20300,6 +20896,105 @@ test "staging a line advances the cursor past context to the next change (e2e)" 
     try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+NEW2") != null);
 }
 
+test "opt-in discard prompt in the staging view and over the side-by-side review (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf 'base\n' > f.txt
+        \\git add f.txt
+        \\git commit -qm init
+        \\printf 'base\nfirst\nsecond\n' > f.txt
+    );
+
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    app.config.skip_confirm.discard_selection = false;
+    var buf: [256]u8 = undefined;
+
+    try app.refreshFiles();
+    app.file_index = 0;
+    try staging_mod.openStaging(&app);
+    app.staging_cursor = testFindChange(app.staging_diff, staging_mod.stagingFirstLine(&app), false).?;
+
+    // Staging view: `d` asks; declining discards nothing and keeps the view.
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Confirmation.discard_selection, app.pending_confirmation.?);
+    try std.testing.expectEqual(Mode.confirmation, app.mode);
+    try std.testing.expectEqualStrings("Discard the selected lines from the working tree? This cannot be undone.", app.confirmationText(&buf));
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.staging_active);
+    try std.testing.expect(app.confirm_target == .none);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+first") != null);
+
+    // Confirming discards the captured line.
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+first") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+second") != null);
+
+    // Review: the prompt draws over the review, which stays the mode; keys go
+    // to the prompt (esc cancels it instead of leaving the review).
+    try app.openDiffReview();
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.diff_review, app.mode);
+    try std.testing.expect(app.confirm_over_review);
+    try std.testing.expectEqual(Confirmation.discard_selection, app.pending_confirmation.?);
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(Mode.diff_review, app.mode);
+    try std.testing.expect(!app.confirm_over_review);
+    const kept = try app.git.rawFileDiff("f.txt", false, 3);
+    defer a.free(kept);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "+second") != null);
+
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = 'y' });
+    const after = try app.git.rawFileDiff("f.txt", false, 3);
+    defer a.free(after);
+    try std.testing.expectEqualStrings("", after);
+    try std.testing.expect(!app.confirm_over_review);
+    try std.testing.expect(app.mode != .confirmation);
+}
+
+test "opening the review clears a stale prompt flag so it can never answer for the review" {
+    const a = std.testing.allocator;
+    var files = [_]model.FileStatus{
+        .{ .path = @constCast("a.zig"), .short_status = .{ ' ', 'M' }, .has_staged = false, .has_unstaged = true, .tracked = true, .added = false, .deleted = false, .conflict = false },
+    };
+    var app = try testApp(a, &files);
+    defer deinitTestApp(&app);
+    app.focus = .files;
+    a.free(app.diff);
+    app.diff = try a.dupe(u8, "diff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n@@ -1 +1 @@\n-old\n+new\n");
+    // Left over from a prompt an operation dialog replaced.
+    app.confirm_over_review = true;
+    app.pending_confirmation = .undo;
+    try app.openDiffReview();
+    try std.testing.expectEqual(Mode.diff_review, app.mode);
+    try std.testing.expect(!app.confirm_over_review);
+    // So `y` is an ordinary review key, not a stale prompt's confirm.
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expectEqual(Confirmation.undo, app.pending_confirmation.?);
+    try std.testing.expectEqual(Mode.diff_review, app.mode);
+}
+
 test "staging the last change falls back to the change above (e2e)" {
     const a = std.testing.allocator;
     const tio = std.testing.io;
@@ -20470,6 +21165,7 @@ fn testApp(allocator: std.mem.Allocator, files: []model.FileStatus) !App {
 }
 
 fn deinitTestApp(app: *App) void {
+    app.confirm_target.deinit(app.allocator);
     app.clearAiRequest(.title);
     app.clearAiRequest(.description);
     if (app.commit_ai_error) |e| app.allocator.free(e);

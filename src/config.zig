@@ -256,8 +256,10 @@ pub const CommandOutput = enum { show, silent };
 
 /// Per-action toggles to skip the confirm-before prompt for destructive
 /// actions. Field names match the `Confirmation` enum tags in app.zig so the
-/// lookup is a direct `@field`. All default to false (confirmations stay on).
-/// Set via `skip_confirm.<name> = true` in the config.
+/// lookup is a direct `@field`. Most default to false (confirmations stay on).
+/// The few at the end default to true: ziggity has always run those actions
+/// without asking, so their prompt is opt-in (`skip_confirm.<name> = false`).
+/// Set via `skip_confirm.<name> = true|false` in the config.
 pub const ConfirmSkips = struct {
     discard_all: bool = false,
     amend: bool = false,
@@ -295,6 +297,22 @@ pub const ConfirmSkips = struct {
     /// Skip the confirmation before the pull menu's "Reset to remote" hard reset.
     /// Off by default: it discards local commits, so it asks first.
     pull_reset_upstream: bool = false,
+
+    // Opt-in prompts: these default to true (no prompt), matching how ziggity
+    // has always behaved. Set one to false to be asked first.
+
+    /// `d` in the staging view (the selected lines or hunk) or in the
+    /// side-by-side review (the current hunk). The change is gone for good:
+    /// git keeps no copy of uncommitted working-tree edits.
+    discard_selection: bool = true,
+    /// `d` on the Stash panel (the selected entry, or a range). Only dropping
+    /// asks; applying, popping, and every way of creating a stash (including
+    /// the one that keeps the changes in the working tree) never do.
+    drop_stash: bool = true,
+    /// A hard reset from the reset menu, asked only when the working tree or
+    /// index holds changes the reset would throw away (untracked files are
+    /// left alone by the reset, so they do not count).
+    reset_hard: bool = true,
 };
 
 pub const Config = struct {
@@ -954,6 +972,10 @@ test "config parser applies result-dialog, command-output, and skip-confirm flag
     try std.testing.expectEqual(StagingSplitMode.auto, cfg.staging_split); // auto by default
     try std.testing.expect(!cfg.skip_confirm.discard_all);
     try std.testing.expect(!cfg.skip_confirm.amend); // amend confirms by default
+    // The opt-in prompts default to off (skip), so behavior is unchanged.
+    try std.testing.expect(cfg.skip_confirm.discard_selection);
+    try std.testing.expect(cfg.skip_confirm.drop_stash);
+    try std.testing.expect(cfg.skip_confirm.reset_hard);
     try std.testing.expectEqual(model.CommitGraphMode.on, cfg.commit_graph); // graph on by default
     try std.testing.expectEqual(model.CommitGraphScope.current, cfg.commit_graph_scope); // current branch by default
     try std.testing.expectEqual(model.PullMode.git, cfg.pull_mode); // honor git pull.rebase by default
@@ -975,6 +997,7 @@ test "config parser applies result-dialog, command-output, and skip-confirm flag
         \\skip_confirm.discard_all = true
         \\skip_confirm.amend = true
         \\skip_confirm.undo = yes
+        \\skip_confirm.drop_stash = false
         \\skip_confirm.bogus = true
         \\result_dialog = nonsense
         \\branch_sort_order = recency
@@ -1014,6 +1037,8 @@ test "config parser applies result-dialog, command-output, and skip-confirm flag
     try std.testing.expect(cfg.skip_confirm.discard_all);
     try std.testing.expect(cfg.skip_confirm.amend);
     try std.testing.expect(cfg.skip_confirm.undo);
+    try std.testing.expect(!cfg.skip_confirm.drop_stash); // opted in to the prompt
+    try std.testing.expect(cfg.skip_confirm.reset_hard); // untouched: still no prompt
     try std.testing.expect(!cfg.skip_confirm.merge_branch); // untouched
     try std.testing.expect(cfg.expand_focused_side_panel);
     try std.testing.expectEqual(@as(u8, 3), cfg.expanded_side_panel_weight);

@@ -272,6 +272,12 @@ skip_confirm.force_push = false        # auto --force-with-lease when a push is 
 skip_confirm.force_push_plain = false  # auto --force when force-with-lease is rejected
 skip_confirm.pull_reset_upstream = false  # confirm the pull menu's "Reset to remote"
 
+# A few destructive actions have always run without asking. Their prompt is
+# opt-in: these default to true (no prompt), so set one to false to be asked.
+skip_confirm.discard_selection = true  # `d` on lines or a hunk in the staging view or the side-by-side review
+skip_confirm.drop_stash = true         # `d` on the Stash panel (apply, pop, and creating a stash never ask)
+skip_confirm.reset_hard = true         # hard reset from the reset menu, asked only when tracked changes would be lost
+
 # Any keymap field can be remapped with key.<name>:
 key.quit = q
 key.refresh = R

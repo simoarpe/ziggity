@@ -2034,7 +2034,12 @@ fn render(vx: *vaxis.Vaxis, app: *app_mod.App) void {
         .recent_repos => drawRecentReposPopup(root, app),
         .conflict_resolve => drawConflicts(root, app),
         .pr_preview => drawPrPreviewPopup(root, app),
-        .diff_review => drawDiffReview(root, app),
+        .diff_review => {
+            drawDiffReview(root, app);
+            // A prompt raised from the review draws over it, so the boxed hunk
+            // it is about stays in view.
+            if (app.confirm_over_review) drawConfirmPopup(root, app);
+        },
         else => {},
     }
 }
@@ -3523,6 +3528,9 @@ fn drawConfirmPopup(root: vaxis.Window, app: *app_mod.App) void {
         .reset_patch => "Discard patch",
         .remove_recent_repo => "Remove from recent list",
         .pull_reset_upstream => "Reset to remote",
+        .discard_selection => "Discard changes",
+        .drop_stash => "Drop stash",
+        .reset_hard => "Hard reset",
     };
     // Wrap the message so a long prompt (e.g. a worktree path) stays readable
     // inside the box instead of being clipped, growing the popup's height.

@@ -381,7 +381,8 @@ pub fn applyStagingSelection(app: *App) !void {
 /// whole hunk goes, otherwise the selected line(s). The active side decides the
 /// target: on the unstaged side the change is dropped from the working tree; on
 /// the staged side it is dropped from both the index and the working tree, so it
-/// is gone entirely. Destructive and immediate (no confirmation), like `space`.
+/// is gone entirely. Immediate by default, like `space`; with
+/// `skip_confirm.discard_selection = false` it asks first.
 pub fn discardStagingSelection(app: *App) !void {
     const parsed = app.staging orelse return;
     if (parsed.hunks.len == 0) {
@@ -435,12 +436,38 @@ pub fn discardStagingSelection(app: *App) !void {
             else => return err,
         };
     };
+    if (!app.shouldSkipConfirm(.discard_selection)) {
+        // Opt-in prompt: it owns the patch from here, so a background reload of
+        // the staging diff (an external edit) cannot change what `y` discards.
+        app.setConfirmTarget(.{ .discard = .{
+            .patch = patch,
+            .origin = .staging,
+            .staged = app.staging_staged_view,
+            .whole_hunk = whole_hunk,
+            .forward = forward,
+        } });
+        return app.requestConfirmation(.discard_selection, "confirm discard {s}", .{if (whole_hunk) "hunk" else "selected lines"});
+    }
     defer app.allocator.free(patch);
+    return applyStagingDiscard(app, patch, app.staging_staged_view, whole_hunk, forward);
+}
 
+/// `y` on the staging view's discard prompt: apply the captured patch, unless
+/// the view closed or switched sides while the prompt was open (then the patch
+/// no longer describes what is on screen, so nothing is discarded).
+pub fn confirmStagingDiscard(app: *App, d: app_mod.ConfirmTarget.Discard) !void {
+    if (!app.staging_active or app.staging_staged_view != d.staged)
+        return app.setMessage("the staging view changed; nothing was discarded", .{});
+    return applyStagingDiscard(app, d.patch, d.staged, d.whole_hunk, d.forward);
+}
+
+/// Apply a discard built by `discardStagingSelection`, then refresh the view and
+/// move the cursor on.
+fn applyStagingDiscard(app: *App, patch: []const u8, staged: bool, whole_hunk: bool, forward: bool) !void {
     var result = if (forward)
-        try app.git.discardForwardPatch(patch, app.staging_staged_view)
+        try app.git.discardForwardPatch(patch, staged)
     else
-        try app.git.discardStagingPatch(patch, app.staging_staged_view);
+        try app.git.discardStagingPatch(patch, staged);
     defer result.deinit(app.allocator);
     if (!result.ok()) {
         const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
@@ -570,10 +597,18 @@ pub fn toggleFileStaged(app: *App) !void {
 /// `tryFlushStaging`), coalesced with any other rapid toggles, so input never
 /// blocks on git. Re-toggling a path just overwrites its desired state.
 pub fn queueStageOp(app: *App, path: []const u8, stage: bool) !void {
+    // Record the pending state before touching the model, and own the key
+    // before it enters the map: inserting the borrowed `path` and copying it
+    // afterwards would leave the map holding a key it does not own (freed later
+    // as if it did) if the copy failed.
+    if (app.stage_pending.getPtr(path)) |pending| {
+        pending.* = stage;
+    } else {
+        const owned = try app.allocator.dupe(u8, path);
+        errdefer app.allocator.free(owned);
+        try app.stage_pending.put(app.allocator, owned, stage);
+    }
     applyOptimisticStage(app, stage, &[_][]const u8{path});
-    const gop = try app.stage_pending.getOrPut(app.allocator, path);
-    if (!gop.found_existing) gop.key_ptr.* = try app.allocator.dupe(u8, path);
-    gop.value_ptr.* = stage;
     // Drop any background worktree snapshot started before this change so it
     // can't clobber the optimistic state with the pre-toggle index.
     app.refresh_generation +%= 1;

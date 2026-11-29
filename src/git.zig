@@ -113,6 +113,13 @@ fn literalPathspec(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, ":(literal){s}", .{path});
 }
 
+/// Global git option placed before the subcommand when the arguments after `--`
+/// are file names taken from the Files panel (or a commit's file list). Without
+/// it git reads them as pathspec patterns, so a file named `file[1]` also
+/// matches `file1`: staging it stages both, and discarding it also wipes (or,
+/// when untracked, deletes) the unrelated file. `isReadOnly` skips past it.
+const literal_pathspecs = "--literal-pathspecs";
+
 /// Run a process like `std.process.run`, but retry briefly on a transient git
 /// lock error instead of surfacing it. Returns the last result either way; the
 /// returned stdout/stderr are owned by `allocator`. Used for every git command
@@ -279,7 +286,10 @@ pub const Git = struct {
 
     /// Read-only invocations ziggity issues during loads/refreshes; these are
     /// kept out of the command log so the auto-refresh does not flood it.
-    fn isReadOnly(args: []const []const u8) bool {
+    fn isReadOnly(all_args: []const []const u8) bool {
+        // A leading `--literal-pathspecs` is a global option, not the
+        // subcommand: classify by what follows it.
+        const args = if (all_args.len > 0 and std.mem.eql(u8, all_args[0], literal_pathspecs)) all_args[1..] else all_args;
         if (args.len == 0) return true;
         const reads = [_][]const u8{ "status", "diff", "diff-tree", "log", "show", "rev-parse", "rev-list", "for-each-ref", "ls-files", "reflog", "cat-file" };
         for (reads) |r| if (std.mem.eql(u8, args[0], r)) return true;
@@ -390,9 +400,9 @@ pub const Git = struct {
         const context_arg = try std.fmt.allocPrint(self.allocator, "--unified={d}", .{diff_context});
         defer self.allocator.free(context_arg);
         if (staged) {
-            return self.output(&.{ "diff", "--staged", "--no-ext-diff", "--no-color", context_arg, "--", path });
+            return self.output(&.{ literal_pathspecs, "diff", "--staged", "--no-ext-diff", "--no-color", context_arg, "--", path });
         }
-        return self.output(&.{ "diff", "--no-ext-diff", "--no-color", context_arg, "--", path });
+        return self.output(&.{ literal_pathspecs, "diff", "--no-ext-diff", "--no-color", context_arg, "--", path });
     }
 
     /// The whole staged (or unstaged) diff with 3 lines of context — used to
@@ -602,8 +612,8 @@ pub const Git = struct {
     /// Resolve a conflicted file by keeping our side (or theirs), then stage it.
     pub fn resolveConflict(self: *Git, path: []const u8, take_theirs: bool) !ExecResult {
         const side = if (take_theirs) "--theirs" else "--ours";
-        if (try self.runStep(&.{ "checkout", side, "--", path })) |failure| return failure;
-        if (try self.runStep(&.{ "add", "--", path })) |failure| return failure;
+        if (try self.runStep(&.{ literal_pathspecs, "checkout", side, "--", path })) |failure| return failure;
+        if (try self.runStep(&.{ literal_pathspecs, "add", "--", path })) |failure| return failure;
         return self.successResult();
     }
 
@@ -1455,7 +1465,7 @@ pub const Git = struct {
     pub fn diffForCommitFile(self: *Git, hash: []const u8, path: []const u8, diff_context: u32) ![]u8 {
         const context_arg = try std.fmt.allocPrint(self.allocator, "--unified={d}", .{diff_context});
         defer self.allocator.free(context_arg);
-        var result = try self.exec(&.{ "show", "-m", "--first-parent", hash, "--no-ext-diff", "--no-color", context_arg, "--format=", "--", path });
+        var result = try self.exec(&.{ literal_pathspecs, "show", "-m", "--first-parent", hash, "--no-ext-diff", "--no-color", context_arg, "--format=", "--", path });
         errdefer result.deinit(self.allocator);
         if (!result.ok()) return GitError.CommandFailed;
         self.allocator.free(result.stderr);
@@ -1489,7 +1499,7 @@ pub const Git = struct {
         if (paths.len == 0) return self.successResult();
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
-        try args.appendSlice(self.allocator, &.{ "add", "--" });
+        try args.appendSlice(self.allocator, &.{ literal_pathspecs, "add", "--" });
         try args.appendSlice(self.allocator, paths);
         return self.exec(args.items);
     }
@@ -1498,7 +1508,7 @@ pub const Git = struct {
         if (paths.len == 0) return self.successResult();
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
-        try args.appendSlice(self.allocator, &.{ "reset", "HEAD", "--" });
+        try args.appendSlice(self.allocator, &.{ literal_pathspecs, "reset", "HEAD", "--" });
         try args.appendSlice(self.allocator, paths);
         return self.exec(args.items);
     }
@@ -1515,9 +1525,9 @@ pub const Git = struct {
         if (file.isRename()) {
             if (try self.resetFilePaths(file)) |failure| return failure;
             if (file.previous_path) |previous| {
-                if (try self.runStep(&.{ "checkout", "HEAD", "--", previous })) |failure| return failure;
+                if (try self.runStep(&.{ literal_pathspecs, "checkout", "HEAD", "--", previous })) |failure| return failure;
             }
-            if (try self.runStep(&.{ "clean", "-fd", "--", file.path })) |failure| return failure;
+            if (try self.runStep(&.{ literal_pathspecs, "clean", "-fd", "--", file.path })) |failure| return failure;
             return self.successResult();
         }
 
@@ -1525,18 +1535,18 @@ pub const Git = struct {
             if (file.has_staged) {
                 if (try self.resetFilePaths(file)) |failure| return failure;
             }
-            if (try self.runStep(&.{ "clean", "-fd", "--", file.path })) |failure| return failure;
+            if (try self.runStep(&.{ literal_pathspecs, "clean", "-fd", "--", file.path })) |failure| return failure;
             return self.successResult();
         }
 
-        if (try self.runStep(&.{ "checkout", "HEAD", "--", file.path })) |failure| return failure;
+        if (try self.runStep(&.{ literal_pathspecs, "checkout", "HEAD", "--", file.path })) |failure| return failure;
         return self.successResult();
     }
 
     /// Discard only the unstaged (working-tree) changes for a file, keeping any
     /// staged changes intact by restoring the working tree from the index.
     pub fn discardUnstaged(self: *Git, file: model.FileStatus) !ExecResult {
-        return self.exec(&.{ "checkout", "--", file.path });
+        return self.exec(&.{ literal_pathspecs, "checkout", "--", file.path });
     }
 
     pub fn discardAll(self: *Git) !ExecResult {
@@ -2108,11 +2118,44 @@ pub const Git = struct {
         return self.exec(&.{ "stash", "drop", selector });
     }
 
-    /// Drop several stash entries. Entries are dropped highest-index-first so the
-    /// lower indices stay valid as the list shifts.
-    pub fn stashDropMany(self: *Git, indices: []const usize) !ExecResult {
-        const sorted = try self.allocator.dupe(usize, indices);
+    /// A stash entry as it was when selected: its position in the list and the
+    /// stash commit it named, so the position can be checked before acting.
+    pub const StashTarget = struct { index: usize, hash: []const u8 };
+
+    const stash_list_changed = "The stash list changed since the selection was made, so nothing was dropped. Review the list and try again.";
+
+    /// Whether `stash@{index}` still names the stash commit `hash`. git stash
+    /// commands only take a position, and the list can shift between selecting
+    /// an entry and acting on it (a stash made or dropped in another terminal),
+    /// so a stale position would hit a different entry.
+    fn stashTargetCurrent(self: *Git, target: StashTarget) !bool {
+        if (target.hash.len == 0) return false;
+        var buf: [32]u8 = undefined;
+        const selector = std.fmt.bufPrint(&buf, "stash@{{{d}}}", .{target.index}) catch return false;
+        var r = try self.exec(&.{ "rev-parse", "--quiet", "--verify", selector });
+        defer r.deinit(self.allocator);
+        if (!r.ok()) return false;
+        return std.mem.eql(u8, std.mem.trim(u8, r.stdout, " \t\r\n"), target.hash);
+    }
+
+    /// A failed result carrying `message`, for a refusal made before running git.
+    fn refusal(self: *Git, message: []const u8) !ExecResult {
+        const stdout = try self.allocator.alloc(u8, 0);
+        errdefer self.allocator.free(stdout);
+        return .{ .stdout = stdout, .stderr = try self.allocator.dupe(u8, message), .term = .{ .exited = 1 } };
+    }
+
+    /// Drop the given stash entries. Every target is checked against the commit
+    /// it named when selected before any is dropped: if one no longer matches,
+    /// the list moved underneath and nothing is dropped. Entries then go
+    /// highest-index-first so the lower indices stay valid as the list shifts.
+    pub fn stashDropVerified(self: *Git, targets: []const StashTarget) !ExecResult {
+        for (targets) |t| {
+            if (!try self.stashTargetCurrent(t)) return self.refusal(stash_list_changed);
+        }
+        const sorted = try self.allocator.alloc(usize, targets.len);
         defer self.allocator.free(sorted);
+        for (targets, sorted) |t, *idx| idx.* = t.index;
         std.mem.sort(usize, sorted, {}, std.sort.desc(usize));
         for (sorted) |idx| {
             var r = try self.stashDrop(idx);
@@ -2124,8 +2167,11 @@ pub const Git = struct {
 
     /// Rename a stash: drop the entry and re-store its commit `hash` under the new
     /// `message` (git has no in-place rename). The renamed stash returns to the
-    /// top of the list.
+    /// top of the list. The position is checked against `hash` first, so a list
+    /// that shifted since the selection never drops a different entry.
     pub fn renameStash(self: *Git, index: usize, hash: []const u8, message: []const u8) !ExecResult {
+        if (!try self.stashTargetCurrent(.{ .index = index, .hash = hash }))
+            return self.refusal("The stash list changed since the selection was made, so nothing was renamed. Review the list and try again.");
         const selector = try std.fmt.allocPrint(self.allocator, "stash@{{{d}}}", .{index});
         defer self.allocator.free(selector);
         var r = try self.exec(&.{ "stash", "drop", selector });
@@ -2297,7 +2343,7 @@ pub const Git = struct {
     fn resetFilePaths(self: *Git, file: model.FileStatus) !?ExecResult {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
-        try args.appendSlice(self.allocator, &.{ "reset", "HEAD", "--", file.path });
+        try args.appendSlice(self.allocator, &.{ literal_pathspecs, "reset", "HEAD", "--", file.path });
         if (file.previous_path) |previous| try args.append(self.allocator, previous);
         return self.runStep(args.items);
     }
@@ -2718,18 +2764,24 @@ pub fn parseStash(allocator: std.mem.Allocator, bytes: []const u8) ![]model.Stas
         if (line.len == 0) continue;
         var fields = std.mem.splitScalar(u8, line, 0);
         const selector = fields.next() orelse continue;
-        const hash = fields.next() orelse "";
-        const time = fields.next() orelse "";
-        const message = fields.next() orelse "";
-        var entry = model.StashEntry{
+        // Copy each field under its own errdefer: a failure partway through
+        // must free the copies already made (a struct literal of `try`s leaks
+        // them). Reserve the slot first so the append itself cannot fail.
+        try entries.ensureUnusedCapacity(allocator, 1);
+        const selector_copy = try allocator.dupe(u8, selector);
+        errdefer allocator.free(selector_copy);
+        const hash = try allocator.dupe(u8, fields.next() orelse "");
+        errdefer allocator.free(hash);
+        const time = try allocator.dupe(u8, fields.next() orelse "");
+        errdefer allocator.free(time);
+        const message = try allocator.dupe(u8, fields.next() orelse "");
+        entries.appendAssumeCapacity(.{
             .index = parseStashIndex(selector) orelse entries.items.len,
-            .selector = try allocator.dupe(u8, selector),
-            .hash = try allocator.dupe(u8, hash),
-            .time = try allocator.dupe(u8, time),
-            .message = try allocator.dupe(u8, message),
-        };
-        errdefer entry.deinit(allocator);
-        try entries.append(allocator, entry);
+            .selector = selector_copy,
+            .hash = hash,
+            .time = time,
+            .message = message,
+        });
     }
 
     return entries.toOwnedSlice(allocator);
@@ -2978,6 +3030,12 @@ test "command log filters read-only invocations" {
     try std.testing.expect(!Git.isReadOnly(&.{ "commit", "-m", "x" }));
     try std.testing.expect(!Git.isReadOnly(&.{ "branch", "-d", "--", "feat" }));
     try std.testing.expect(!Git.isReadOnly(&.{ "tag", "--", "v1" }));
+    // The literal-pathspecs global option is skipped when classifying, so a
+    // preview diff stays out of the log and a mutation is still recorded.
+    try std.testing.expect(Git.isReadOnly(&.{ literal_pathspecs, "diff", "--", "f" }));
+    try std.testing.expect(Git.isReadOnly(&.{ literal_pathspecs, "show", "abc", "--", "f" }));
+    try std.testing.expect(!Git.isReadOnly(&.{ literal_pathspecs, "add", "--", "f" }));
+    try std.testing.expect(!Git.isReadOnly(&.{ literal_pathspecs, "checkout", "HEAD", "--", "f" }));
     try std.testing.expect(!Git.isReadOnly(&.{ "stash", "pop" }));
     try std.testing.expect(!Git.isReadOnly(&.{"push"}));
 }
@@ -3318,6 +3376,20 @@ test "stripCommentLines drops comments and trims surrounding blanks" {
     const empty = try stripCommentLines(a, "# all comments\n#\n");
     defer a.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "parseStash frees what it copied when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseStashAll, .{});
+}
+
+fn parseStashAll(allocator: std.mem.Allocator) !void {
+    const entries = try parseStash(allocator, "stash@{0}\x00aaa\x00now\x00On main: one\nstash@{1}\x00bbb\x00then\x00On main: two\n");
+    defer {
+        for (entries) |*e| e.deinit(allocator);
+        allocator.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("bbb", entries[1].hash);
 }
 
 test "stashFile treats the selected path as a literal pathspec" {

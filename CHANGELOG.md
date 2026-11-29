@@ -16,6 +16,30 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Added
+- Optional confirmations for three destructive actions that have always run
+  without asking. They stay off by default, so nothing changes unless you turn
+  them on: `skip_confirm.discard_selection = false` asks before `d` discards
+  lines or a hunk in the staging view or the side-by-side review (the prompt
+  opens over the review, so the hunk stays in view);
+  `skip_confirm.drop_stash = false` asks before `d` drops stash entries
+  (applying, popping, and creating a stash never ask); and
+  `skip_confirm.reset_hard = false` asks before a hard reset from the reset
+  menu, but only when there are tracked changes it would throw away.
+
+### Fixed
+- File names containing `*`, `?`, or `[` are now treated literally. git read
+  them as patterns, so staging a file named `file[1]` also staged `file1`, and
+  discarding it also threw away the changes in `file1` (or deleted `file1` if it
+  was untracked). Staging, unstaging, discarding, resolving a conflict, and the
+  per-file diffs now all name exactly the selected file.
+- Dropping or renaming a stash no longer hits the wrong entry when the stash
+  list changed after you selected it (for example, a stash made or dropped in
+  another terminal). ziggity checks that each selected position still holds the
+  same stash first, and if not, drops nothing and asks you to look again.
+- Fixed a few memory errors that could only happen when the system runs out of
+  memory, one of which could crash ziggity by freeing the same message twice.
+
 ## [0.68.0] - 2026-11-29
 
 ### Fixed

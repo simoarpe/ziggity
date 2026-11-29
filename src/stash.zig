@@ -3,6 +3,8 @@
 //! `*App`; mutating actions route through the shared background mutation queue.
 const std = @import("std");
 const app_mod = @import("app.zig");
+const git_mod = @import("git.zig");
+const model = @import("model.zig");
 
 const App = app_mod.App;
 
@@ -71,25 +73,51 @@ pub fn createPatchFromSelectedStash(self: *App) !void {
     try self.setMessage("wrote patch to {s}", .{filename});
 }
 
+/// `d` on the Stash panel: drop the selected range, or the selected entry.
+/// Immediate by default; with `skip_confirm.drop_stash = false` it asks first.
+/// (Only dropping can ask: apply, pop, and every way of creating a stash run
+/// as they always have.)
 pub fn dropSelectedStash(self: *App) !void {
+    var single: [1]model.StashEntry = undefined;
+    var entries: []const model.StashEntry = &.{};
+    var from_range = false;
     if (self.rangeActive() and self.focus == .stash) {
         if (self.rangeBounds()) |bnd| {
-            var indices: std.ArrayList(usize) = .empty;
-            defer indices.deinit(self.allocator);
-            var i = bnd.lo;
-            while (i <= bnd.hi and i < self.data.stash.len) : (i += 1) {
-                try indices.append(self.allocator, self.data.stash[i].index);
-            }
-            if (indices.items.len > 0) {
-                const n = indices.items.len;
-                self.clearRange();
-                return self.requestMutation(.{ .stash_drop_many = indices.items }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {d} stash entries", .{n});
+            const end = @min(bnd.hi + 1, self.data.stash.len);
+            if (bnd.lo < end) {
+                entries = self.data.stash[bnd.lo..end];
+                from_range = true;
             }
         }
     }
-    const entry = self.selectedStash() orelse {
-        try self.setMessage("no stash entry selected", .{});
-        return;
-    };
-    return self.requestMutation(.{ .stash_drop = entry.index }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {s}", .{entry.selector});
+    if (entries.len == 0) {
+        single[0] = self.selectedStash() orelse {
+            try self.setMessage("no stash entry selected", .{});
+            return;
+        };
+        entries = &single;
+    }
+    if (!self.shouldSkipConfirm(.drop_stash)) {
+        // Opt-in prompt: capture the entries, so a stash list reload while it
+        // is open cannot change what `y` drops.
+        self.setConfirmTarget(.{ .drop_stash = .{ .entries = try model.dupeStashes(self.allocator, entries), .from_range = from_range } });
+        return self.requestConfirmation(.drop_stash, "confirm drop stash", .{});
+    }
+    return requestStashDrop(self, entries, from_range);
+}
+
+/// Queue the drop of `entries` (borrowed: the mutation copies what it needs).
+/// Each carries the stash commit it named when selected, and the drop checks
+/// every one before git drops anything, so a list that shifted in the meantime
+/// (a stash made or dropped elsewhere) drops nothing instead of the wrong entry.
+pub fn requestStashDrop(self: *App, entries: []const model.StashEntry, from_range: bool) !void {
+    if (entries.len == 0) return;
+    const targets = try self.allocator.alloc(git_mod.Git.StashTarget, entries.len);
+    defer self.allocator.free(targets);
+    for (entries, targets) |entry, *target| target.* = .{ .index = entry.index, .hash = entry.hash };
+    if (from_range) {
+        self.clearRange();
+        return self.requestMutation(.{ .stash_drop = targets }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {d} stash entries", .{entries.len});
+    }
+    return self.requestMutation(.{ .stash_drop = targets }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {s}", .{entries[0].selector});
 }
