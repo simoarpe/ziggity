@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-11-29
+
 ### Added
 - Untracked files can be staged line by line. `enter` on a new file opens the
   staging view with every line shown as an addition; staging some of them adds
