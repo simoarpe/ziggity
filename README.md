@@ -426,8 +426,8 @@ subscriptions you may already have, so there is no per-token bill.
    pi-ai login
    ```
 
-2. Point ziggity at it from your config (`<repo>/.ziggity.ini`, or the file in
-   `ZIGGITY_CONFIG` for every repo):
+2. Point ziggity at it from your config (the file in `ZIGGITY_CONFIG` for every
+   repo, or `<repo>/.git/ziggity.ini` for one):
 
    ```ini
    ai.command = pi -p
@@ -449,7 +449,7 @@ completion on stdout works. Want a specific provider through an API key? Use
 [`ollama run <model>`](https://github.com/ollama/ollama).
 
 To steer the style, point `ai.commit.instructions` at a Markdown file (for
-example `./commit-instructions.md` beside your `.ziggity.ini`) with your
+example `./commit-instructions.md` beside your config file) with your
 conventions, tone, or Conventional Commits rules; it feeds into the prompt and
 supports `# Title` and `# Body` sections. It is opt-in: with the setting unset,
 no file is loaded; a relative path resolves against the directory of the config
@@ -508,14 +508,23 @@ Every key, including the panel key tab cycling, is in
 Ziggity loads its defaults, then reads (each overriding the previous):
 
 1. the path in `ZIGGITY_CONFIG`
-2. `<repo>/.ziggity.ini`
+2. `<repo>/.git/ziggity.ini`
 
 There is **no** auto loaded global file (no `~/.config/ziggity/`, no XDG
 path). To apply settings everywhere, point `ZIGGITY_CONFIG` at a file from
 your shell profile, e.g.
 `export ZIGGITY_CONFIG="$HOME/.config/ziggity/config.ini"`, and a repo's
-`.ziggity.ini` overrides those per repo. Without any file, settings fall back
-to per repo auto detection (notably the editor).
+`.git/ziggity.ini` overrides those per repo. Without any file, settings fall
+back to per repo auto detection (notably the editor). Switching to another
+repository inside ziggity loads the config of the one you switch to.
+
+The per repo file sits inside `.git` on purpose. Some settings are shell
+commands (`command.<key>`, `ai.command`, `editor_command`), and a file in the
+working tree arrives with any clone or checked out branch. Nothing git
+transfers can put a file in `.git`, so this one is always your own, like the
+repo's `config` and hooks. A `.ziggity.ini` in the working tree, where this file
+used to live, is not read: ziggity points it out once at startup so you can
+move it with `mv .ziggity.ini .git/ziggity.ini`.
 
 [docs/configuration.md](docs/configuration.md) is the annotated `.ini` with
 every setting, key and color, plus the staging layout and editor rules.

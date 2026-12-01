@@ -620,11 +620,18 @@ const RefreshTicker = struct {
     stop: std.atomic.Value(bool) = .init(false),
 };
 
+/// Copy the settings this module keeps outside `app.config` (the theme and the
+/// word-diff switch, read on every drawn cell). Called at startup and after a
+/// switch to another repository, which may have loaded a different config.
+fn applyConfigCaches(app: *const app_mod.App) void {
+    ui_theme = app.config.theme;
+    word_diff_enabled = app.config.highlight_word_diff;
+}
+
 pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     const io = init.io;
     const allocator = init.gpa;
-    ui_theme = app.config.theme;
-    word_diff_enabled = app.config.highlight_word_diff;
+    applyConfigCaches(app);
     defer deinitWordCache();
     defer app_mod.deinitWrapCache();
     defer app_mod.deinitLineIndexCache();
@@ -1041,6 +1048,9 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
             const push = app.reroot_push;
             app.reRootTo(new_root, push) catch {};
             app.allocator.free(new_root);
+            // The switch may have loaded another repository's config; refresh
+            // what this module copies out of it.
+            applyConfigCaches(app);
 
             // On a successful switch the app marks an initial load pending; start
             // it against the new root. (A failed switch leaves the app unchanged.)
@@ -1422,18 +1432,14 @@ fn spinnerGlyph(frame: usize) []const u8 {
 }
 
 fn refreshTickerRun(state: *RefreshTicker) void {
-    // Idle working-tree refresh cadence (configurable, default 10s). A tighter
-    // interval makes `git status` thrash a large repo; 0 disables the periodic
-    // refresh entirely (it still refreshes after ops and on focus).
-    const interval_ms: u64 = @as(u64, state.app.config.refresh_interval_secs) * 1000;
-    // Background auto-fetch cadence (config `fetch_interval_secs`, 0 = off). Seed
-    // the accumulator so the first fetch fires a few seconds after startup rather
-    // than a full interval later.
-    const fetch_interval_ms: u64 = @as(u64, state.app.config.fetch_interval_secs) * 1000;
-    var fetch_ms: u64 = if (fetch_interval_ms > 3000) fetch_interval_ms - 3000 else 0;
-    // Cheap external-change poll cadence (config `external_change_interval_secs`,
-    // 0 = off). Much tighter than the working-tree refresh, but only hashes refs.
-    const ext_interval_ms: u64 = @as(u64, state.app.config.external_change_interval_secs) * 1000;
+    // The three cadences below come from the config through atomics on the app
+    // (see `App.publishTimerIntervals`) and are re-read on every tick, because
+    // switching to a repository with its own config file can change them.
+    //
+    // Seed the fetch accumulator so the first background fetch fires a few
+    // seconds after startup rather than a full interval later.
+    const first_fetch_interval_ms: u64 = state.app.fetch_interval_ms.load(.acquire);
+    var fetch_ms: u64 = if (first_fetch_interval_ms > 3000) first_fetch_interval_ms - 3000 else 0;
     var ext_ms: u64 = 0;
     var idle_ms: u64 = 0;
     while (!state.stop.load(.acquire)) {
@@ -1442,6 +1448,17 @@ fn refreshTickerRun(state: *RefreshTicker) void {
         // tick instead of waiting out a long idle sleep.
         std.Io.sleep(state.io, spinner_tick, .awake) catch return;
         if (state.stop.load(.acquire)) return;
+        // Idle working-tree refresh cadence (`refresh_interval_secs`, default
+        // 10s). A tighter interval makes `git status` thrash a large repo; 0
+        // disables the periodic refresh (it still refreshes after ops and on
+        // focus).
+        const interval_ms: u64 = state.app.refresh_interval_ms.load(.acquire);
+        // Background auto-fetch cadence (`fetch_interval_secs`, 0 = off).
+        const fetch_interval_ms: u64 = state.app.fetch_interval_ms.load(.acquire);
+        // Cheap external-change poll cadence (`external_change_interval_secs`,
+        // 0 = off). Much tighter than the working-tree refresh, but only hashes
+        // refs.
+        const ext_interval_ms: u64 = state.app.external_change_interval_ms.load(.acquire);
         const busy = state.app.busy_flag.load(.acquire);
         // Busy: animate the loading spinner on every fast tick (spinner only — the
         // worktree refresh rides the slower cadence below, so a long preview load

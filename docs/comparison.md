@@ -269,7 +269,7 @@ API key for. Want it fully local? [`ollama run <model>`](https://github.com/olla
 keeps it on your machine. Nothing is baked into ziggity either way.
 
 The style is steerable too: point `ai.commit.instructions` at a Markdown file
-(for example `.ziggity/commit-instructions.md`) for per-project conventions,
+(for example `./commit-instructions.md` beside your config) for per-project conventions,
 tone, or Conventional Commits rules, and turn ziggity's built-in guidance off
 with `ai.commit.style_defaults = false` when you want your file to decide
 everything.

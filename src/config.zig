@@ -211,6 +211,11 @@ pub const CustomCommand = struct {
 
 pub const max_custom_commands = 16;
 
+/// The repository's own config file, inside its git directory (see `Config.load`).
+pub const repo_config_name = "ziggity.ini";
+/// Where that file used to live, in the working tree root. No longer read.
+pub const legacy_repo_config_name = ".ziggity.ini";
+
 /// A fixed-capacity string, so config needs no allocation or teardown.
 fn FixedStr(comptime cap: usize) type {
     return struct {
@@ -390,9 +395,9 @@ pub const Config = struct {
     /// commit prompt (shared / `# Title` / `# Body` sections). Opt-in: **unset
     /// loads nothing** (no implicit default location). A relative path resolves
     /// against the directory of the config file that set it (so a path next to
-    /// `.ziggity.ini`, or next to a global `ZIGGITY_CONFIG`, just works); an
-    /// absolute path is used as-is. Stored already resolved. A common choice is
-    /// `./commit-instructions.md` beside the config.
+    /// the repository's `.git/ziggity.ini`, or next to a global `ZIGGITY_CONFIG`,
+    /// just works); an absolute path is used as-is. Stored already resolved. A
+    /// common choice is `./commit-instructions.md` beside the config.
     ai_commit_instructions: FixedStr(1024) = .{},
     /// Path to the pull-request instructions file, like `ai_commit_instructions`
     /// but for generated PR titles/descriptions. Opt-in: unset loads nothing.
@@ -482,29 +487,95 @@ pub const Config = struct {
     editor: EditorConfig = .{},
     custom_commands: [max_custom_commands]CustomCommand = undefined,
     custom_count: usize = 0,
+    /// Not settings: where `load` looked for the repository's own config file
+    /// (empty when it had no git directory to look in), and whether the working
+    /// tree still has a `.ziggity.ini` from before that file moved into the git
+    /// directory. The app uses both to tell the user, once, where to move it.
+    repo_config_path: FixedStr(1024) = .{},
+    legacy_repo_config: bool = false,
 
     /// AI features are available only when a generation command is configured.
     pub fn aiConfigured(self: *const Config) bool {
         return self.ai_command.get().len > 0;
     }
 
+    /// Load the configuration: the defaults, then the file in `ZIGGITY_CONFIG`,
+    /// then the repository's own `ziggity.ini`, each overriding the previous.
+    ///
+    /// The repository's file lives in its git directory (`<repo>/.git/ziggity.ini`)
+    /// and is never read from the working tree. Several settings are shell lines
+    /// (`command.<key>`, `ai.command`, `editor_command`), and a file in the
+    /// working tree arrives with any clone or checked-out branch, so reading it
+    /// there would let a repository's author pick the commands run by whoever
+    /// opens it. Nothing git transfers can place a file in the git directory,
+    /// which makes this file as much the user's own as the repository's `config`
+    /// and hooks. `git_dir` is the worktree's git directory (empty skips the
+    /// repository file); `repo_root` is only used to notice a leftover
+    /// `.ziggity.ini` from before the move.
     pub fn load(
         allocator: std.mem.Allocator,
         io: std.Io,
         env_map: *std.process.Environ.Map,
         repo_root: []const u8,
+        git_dir: []const u8,
     ) !Config {
         var cfg: Config = .{};
 
-        if (env_map.get("ZIGGITY_CONFIG")) |path| {
+        const global_path = env_map.get("ZIGGITY_CONFIG");
+        if (global_path) |path| {
             try cfg.applyFile(allocator, io, path);
         }
 
-        const repo_config = try std.fmt.allocPrint(allocator, "{s}/.ziggity.ini", .{repo_root});
-        defer allocator.free(repo_config);
-        try cfg.applyFile(allocator, io, repo_config);
+        if (git_dir.len > 0) {
+            const repo_config = try repoConfigPath(allocator, io, git_dir);
+            defer allocator.free(repo_config);
+            cfg.repo_config_path.set(repo_config);
+            try cfg.applyFile(allocator, io, repo_config);
+        }
+
+        // The old location is only looked for, never read, so the app can say
+        // where the settings in it went instead of dropping them without a word.
+        const legacy = try std.fs.path.join(allocator, &.{ repo_root, legacy_repo_config_name });
+        defer allocator.free(legacy);
+        const is_global = if (global_path) |path| std.mem.eql(u8, path, legacy) else false;
+        if (!is_global) {
+            if (std.Io.Dir.statFile(.cwd(), io, legacy, .{})) |_| {
+                cfg.legacy_repo_config = true;
+            } else |_| {}
+        }
 
         return cfg;
+    }
+
+    /// Where the repository whose worktree has git directory `git_dir` keeps its
+    /// own config file, whether or not the file exists. Two worktrees of one
+    /// repository give the same path, so comparing paths tells whether a switch
+    /// crosses into a different repository's configuration. Empty for an empty
+    /// `git_dir`. Owned by the caller.
+    pub fn repoConfigPath(allocator: std.mem.Allocator, io: std.Io, git_dir: []const u8) ![]u8 {
+        if (git_dir.len == 0) return allocator.dupe(u8, "");
+        const dir = try repoConfigDir(allocator, io, git_dir);
+        defer allocator.free(dir);
+        return std.fs.path.join(allocator, &.{ dir, repo_config_name });
+    }
+
+    /// The directory that holds a repository's `ziggity.ini`: its git *common*
+    /// directory, so every worktree of the repository shares one file. `git_dir`
+    /// is the current worktree's git directory; for a linked worktree it holds a
+    /// `commondir` file pointing at the common one (gitrepository-layout(5)).
+    /// Owned by the caller.
+    fn repoConfigDir(allocator: std.mem.Allocator, io: std.Io, git_dir: []const u8) ![]u8 {
+        const pointer = try std.fs.path.join(allocator, &.{ git_dir, "commondir" });
+        defer allocator.free(pointer);
+        const raw = std.Io.Dir.readFileAlloc(.cwd(), io, pointer, allocator, .limited(4096)) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return allocator.dupe(u8, git_dir), // no pointer: this is the common directory
+        };
+        defer allocator.free(raw);
+        const target = std.mem.trim(u8, raw, " \t\r\n");
+        if (target.len == 0) return allocator.dupe(u8, git_dir);
+        if (std.fs.path.isAbsolute(target)) return allocator.dupe(u8, target);
+        return std.fs.path.resolveAlloc(allocator, &.{ git_dir, target });
     }
 
     fn applyFile(self: *Config, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {

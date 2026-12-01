@@ -17,10 +17,21 @@ Releases before 0.55.0 are listed on the
 ## [Unreleased]
 
 ### Changed
+- The per repo config file moved from `<repo>/.ziggity.ini` to
+  `<repo>/.git/ziggity.ini`. If you have one, move it:
+  `mv .ziggity.ini .git/ziggity.ini`. The old file is no longer read, and
+  ziggity reminds you once at startup while it is still there. A relative
+  `ai.commit.instructions` or `ai.pr.instructions` path in the file now
+  resolves next to its new location, so `./x.md` becomes `.git/x.md`. All
+  worktrees of a repository share the one file.
 - An AI instructions file (`ai.commit.instructions`, `ai.pr.instructions`) can
   now be up to 64 KB, up from 16 KB.
 
 ### Fixed
+- Switching to another repository inside ziggity (the recent repositories list,
+  entering or leaving a submodule) now loads that repository's config. Before,
+  the settings of the repository ziggity was started in stayed in effect, its
+  custom commands included.
 - An instructions file that is set but cannot be used no longer goes unnoticed.
   Before, a file that was missing, unreadable, or over the size limit was
   skipped without a word and the text was generated without your instructions.
@@ -29,6 +40,14 @@ Releases before 0.55.0 are listed on the
 - A failed PR description generation now shows the reason in the preview (the
   first line of the AI command's error output), as commit message generation
   already did.
+
+### Security
+- A repository can no longer configure the ziggity of whoever opens it. The per
+  repo config was read from the working tree, so a `.ziggity.ini` that came
+  with a clone or a checked out branch could bind any key, including the ones
+  you navigate with, to a shell command (`command.<key>`), or replace
+  `ai.command` and `editor_command`. It is now read from the git directory
+  only, which nothing git transfers can write to.
 
 ## [0.70.0] - 2026-11-29
 

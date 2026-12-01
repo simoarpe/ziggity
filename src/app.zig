@@ -4352,6 +4352,13 @@ pub const App = struct {
     /// Set on terminal focus-gain to restart the ticker's fetch countdown, so a
     /// focus-triggered fetch resets the interval (rather than firing again soon).
     fetch_timer_reset: std.atomic.Value(bool) = .init(false),
+    /// The ticker thread's cadences in milliseconds (0 = off), mirrored from
+    /// `config` by `publishTimerIntervals`. The ticker reads these rather than
+    /// `config` itself, which the UI thread replaces when switching to a
+    /// repository with its own config file.
+    refresh_interval_ms: std.atomic.Value(u32) = .init(0),
+    fetch_interval_ms: std.atomic.Value(u32) = .init(0),
+    external_change_interval_ms: std.atomic.Value(u32) = .init(0),
 
     // Credential entry. When git reports an auth failure on a network op, the
     // two-step prompt collects a username then a (masked) password/token; the
@@ -4432,6 +4439,10 @@ pub const App = struct {
     /// True from startup until the first (async) repo load lands; panels show a
     /// "Loading…" state and mutating input is gated meanwhile.
     initial_load_pending: bool = false,
+    /// Set at startup when the working tree still has a `.ziggity.ini`, which is
+    /// no longer read (the repository's config lives in its git directory now).
+    /// The first finished load says so once, in place of "ready".
+    legacy_config_notice: bool = false,
     /// Slow views (branches/commits/tags/…) queued for an off-thread scoped
     /// reload (per-view refresh). The fast Files/Status views are
     /// refreshed synchronously, so they never appear here and never race.
@@ -4581,13 +4592,14 @@ pub const App = struct {
             }
         }
 
-        const cfg = try config_mod.Config.load(allocator, io, env_map, git.root);
+        const cfg = try config_mod.Config.load(allocator, io, env_map, git.root, git.git_dir);
         git.branch_sort = cfg.branch_sort_order;
         git.log_order = cfg.log_order;
         var app = App{
             .allocator = allocator,
             .git = git,
             .config = cfg,
+            .legacy_config_notice = cfg.legacy_repo_config,
             .wrap_diff = cfg.wrap_diff,
             .tree_view = cfg.show_file_tree,
             // The commit-graph viewer opens in the configured scope; `a` then
@@ -4597,6 +4609,7 @@ pub const App = struct {
         app.files_tree = .{ .collapsed = std.BufSet.init(allocator) };
         app.commit_tree = .{ .collapsed = std.BufSet.init(allocator) };
         app.branch_tree = .{ .collapsed = std.BufSet.init(allocator) };
+        app.publishTimerIntervals();
         git_moved = true;
         errdefer app.deinit();
 
@@ -4728,6 +4741,24 @@ pub const App = struct {
         self.* = undefined;
     }
 
+    /// Tell the user that the `.ziggity.ini` in the working tree is not read any
+    /// more and where the repository's config belongs now, so the settings in it
+    /// do not just stop applying. The new path is shown relative to the repo root
+    /// when it is inside it (the usual `.git/ziggity.ini`), in full otherwise (a
+    /// linked worktree or a submodule keeps its git directory elsewhere).
+    fn announceLegacyConfig(self: *App) !void {
+        const target = self.config.repo_config_path.get();
+        const root = self.git.root;
+        const shown = if (root.len > 0 and target.len > root.len + 1 and
+            std.mem.startsWith(u8, target, root) and target[root.len] == '/')
+            target[root.len + 1 ..]
+        else if (target.len > 0)
+            target
+        else
+            ".git/" ++ config_mod.repo_config_name;
+        try self.setMessage("{s} is no longer read: move it to {s}", .{ config_mod.legacy_repo_config_name, shown });
+    }
+
     /// Mark the initial repo load as in progress. The TUI loop spawns the load
     /// worker and paints the skeleton (panels show "Loading…") immediately;
     /// `applyRepoLoad` lands the data when the worker finishes.
@@ -4787,7 +4818,12 @@ pub const App = struct {
         }
         if (self.tree_view) self.rebuildTree(tree_path) catch {};
         self.updatePreview() catch {};
-        self.setMessage("ready", .{}) catch {};
+        if (self.legacy_config_notice) {
+            self.legacy_config_notice = false;
+            self.announceLegacyConfig() catch {};
+        } else {
+            self.setMessage("ready", .{}) catch {};
+        }
         // Kick a first PR-status fetch (off-thread) now that branches are loaded.
         self.requestPrStatus();
         // The initial load skips tags (see `loadRepoDataAsync`); fetch them now.
@@ -8179,21 +8215,64 @@ pub const App = struct {
         self.data = .{};
     }
 
+    /// Replace the configuration with the one loaded for another repository (see
+    /// `reRootTo`). The commit-graph viewer's scope starts from a configured
+    /// default and is then toggled for the session: it keeps the user's current
+    /// choice unless the new configuration sets a different default than the old
+    /// one did. (The file-list view is reset from the config on every switch, by
+    /// `resetRepoState`.)
+    fn adoptConfig(self: *App, cfg: config_mod.Config) void {
+        if (cfg.commit_graph_scope != self.config.commit_graph_scope)
+            self.commit_graph_all = cfg.commit_graph_scope == .all;
+        self.config = cfg;
+        self.legacy_config_notice = cfg.legacy_repo_config;
+        self.publishTimerIntervals();
+    }
+
+    /// Mirror the config's timer cadences into the atomics the ticker thread reads.
+    fn publishTimerIntervals(self: *App) void {
+        self.refresh_interval_ms.store(@as(u32, self.config.refresh_interval_secs) * 1000, .release);
+        self.fetch_interval_ms.store(@as(u32, self.config.fetch_interval_secs) * 1000, .release);
+        self.external_change_interval_ms.store(@as(u32, self.config.external_change_interval_secs) * 1000, .release);
+    }
+
     /// Switch the whole app to the git repository at `path`. The TUI loop must
     /// have drained its background workers first (they borrow the old root). On
     /// `push`, the current root is saved so <esc> can return. Validates `path`
     /// before tearing anything down, so a failure leaves the app unchanged.
+    ///
+    /// A different repository has its own config file (or none), so its
+    /// configuration is loaded and replaces the current one: the settings of the
+    /// repository being left must not follow into the next. Worktrees of one
+    /// repository share the file, and moving between them keeps the config.
     pub fn reRootTo(self: *App, path: []const u8, push: bool) !void {
         var new_git = git_mod.Git.initAt(self.allocator, self.git.io, self.git.environ, path) catch {
             try self.setMessage("not a git repository: {s}", .{path});
             return;
         };
         errdefer new_git.deinit();
-        new_git.branch_sort = self.config.branch_sort_order;
-        new_git.log_order = self.config.log_order;
+
+        // Loaded before anything is torn down: a config that cannot be loaded
+        // cancels the switch, as it would stop a launch in that repository.
+        var new_config: ?config_mod.Config = null;
+        {
+            const repo_file = try config_mod.Config.repoConfigPath(self.allocator, self.git.io, new_git.git_dir);
+            defer self.allocator.free(repo_file);
+            if (!std.mem.eql(u8, repo_file, self.config.repo_config_path.get())) {
+                new_config = config_mod.Config.load(self.allocator, self.git.io, self.git.environ, new_git.root, new_git.git_dir) catch |err| {
+                    try self.setMessage("cannot load the config for {s}: {s}", .{ path, @errorName(err) });
+                    new_git.deinit();
+                    return;
+                };
+            }
+        }
 
         // Last fallible step before the (infallible) swap.
         if (push) try self.repo_stack.append(self.allocator, try self.allocator.dupe(u8, self.git.root));
+
+        if (new_config) |cfg| self.adoptConfig(cfg);
+        new_git.branch_sort = self.config.branch_sort_order;
+        new_git.log_order = self.config.log_order;
 
         self.resetRepoState();
         self.git.deinit();
@@ -20849,6 +20928,204 @@ test "a failed PR generation keeps its reason for the preview and a success clea
     try std.testing.expect(!app.pr_doc_failed);
     try std.testing.expect(app.pr_doc_error == null);
     try std.testing.expectEqualStrings("Add the feature", app.pr_doc_title);
+}
+
+test "the repository's config is read from its git directory, never from the working tree" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    // The working tree carries a `.ziggity.ini`, as a clone or a checked-out
+    // branch could, with a custom command in it. The user's own file is in .git.
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q -b main
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf 'x\n' > f.txt && git add f.txt && git commit -qm base
+        \\printf 'diff_context = 9\ncommand.k = echo from-the-working-tree\n' > .ziggity.ini
+        \\printf 'diff_context = 7\ncommand.j = echo mine\nai.pr.instructions = ./pr.md\n' > .git/ziggity.ini
+        \\printf 'diff_context = 5\ncommit_summary_limit = 60\n' > global.ini
+        \\git worktree add -q wt -b wt
+    );
+    var g = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer g.deinit();
+
+    const cfg = try config_mod.Config.load(a, tio, &env, g.root, g.git_dir);
+    // Only the file inside .git applied: its value, and its one custom command.
+    try std.testing.expectEqual(@as(u8, 7), cfg.diff_context);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_count);
+    try std.testing.expectEqualStrings("echo mine", cfg.custom_commands[0].command());
+    // A relative path in it resolves next to it, as in any config file.
+    const beside = try std.fs.path.join(a, &.{ g.git_dir, "pr.md" });
+    defer a.free(beside);
+    try std.testing.expectEqualStrings(beside, cfg.ai_pr_instructions.get());
+    // The working-tree file is noticed, so the app can say where it belongs now.
+    try std.testing.expect(cfg.legacy_repo_config);
+    const repo_file = try std.fs.path.join(a, &.{ g.git_dir, "ziggity.ini" });
+    defer a.free(repo_file);
+    try std.testing.expectEqualStrings(repo_file, cfg.repo_config_path.get());
+
+    // A linked worktree has its own git directory but shares the repository's
+    // file. Its checkout has no `.ziggity.ini` (untracked in the main one).
+    const wt_path = try std.fs.path.join(a, &.{ g.root, "wt" });
+    defer a.free(wt_path);
+    var wt = try git_mod.Git.initAt(a, tio, &env, wt_path);
+    defer wt.deinit();
+    try std.testing.expect(!std.mem.eql(u8, wt.git_dir, g.git_dir));
+    const wt_cfg = try config_mod.Config.load(a, tio, &env, wt.root, wt.git_dir);
+    try std.testing.expectEqual(@as(u8, 7), wt_cfg.diff_context);
+    try std.testing.expectEqualStrings(repo_file, wt_cfg.repo_config_path.get());
+    try std.testing.expect(!wt_cfg.legacy_repo_config);
+
+    // ZIGGITY_CONFIG stays the user's file for every repo: read first, and the
+    // repository's file overrides it.
+    const global = try std.fs.path.join(a, &.{ g.root, "global.ini" });
+    defer a.free(global);
+    try env.put("ZIGGITY_CONFIG", global);
+    const layered = try config_mod.Config.load(a, tio, &env, g.root, g.git_dir);
+    try std.testing.expectEqual(@as(u8, 7), layered.diff_context);
+    try std.testing.expectEqual(@as(u16, 60), layered.commit_summary_limit);
+
+    // Without a git directory to look in, there is no repository file at all.
+    _ = env.swapRemove("ZIGGITY_CONFIG");
+    const bare = try config_mod.Config.load(a, tio, &env, g.root, "");
+    try std.testing.expectEqual(@as(u8, 3), bare.diff_context);
+    try std.testing.expectEqual(@as(usize, 0), bare.custom_count);
+    try std.testing.expectEqual(@as(usize, 0), bare.repo_config_path.get().len);
+}
+
+test "a leftover .ziggity.ini is announced once, after the first load" {
+    const allocator = std.testing.allocator;
+    const page = std.heap.page_allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer {
+        app.data.deinit(allocator); // applyRepoLoad makes data gpa-owned
+        deinitTestApp(&app);
+    }
+    var root = "/repo".*;
+    app.git.root = &root;
+    app.config.repo_config_path.set("/repo/.git/ziggity.ini");
+    app.legacy_config_notice = true;
+
+    // In place of "ready", with the new location relative to the repo root.
+    app.initial_load_pending = true;
+    app.applyRepoLoad(model.RepoData{}, page);
+    try std.testing.expectEqualStrings(".ziggity.ini is no longer read: move it to .git/ziggity.ini", app.message);
+    try std.testing.expect(!app.legacy_config_notice);
+
+    // Said once: a later load reports "ready" as usual.
+    app.applyRepoLoad(model.RepoData{}, page);
+    try std.testing.expectEqualStrings("ready", app.message);
+
+    // A linked worktree or a submodule keeps its git directory outside the
+    // working tree, so the path is given in full.
+    app.config.repo_config_path.set("/main/.git/ziggity.ini");
+    app.legacy_config_notice = true;
+    app.applyRepoLoad(model.RepoData{}, page);
+    try std.testing.expectEqualStrings(".ziggity.ini is no longer read: move it to /main/.git/ziggity.ini", app.message);
+}
+
+test "switching repositories loads the config of the repository switched to" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    // `one` and `two` have their own config, `three` has none, `broken` has one
+    // that cannot be loaded (over the size limit), and `one-wt` is a linked
+    // worktree of `one`.
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\for r in one two three broken; do
+        \\  git init -q -b main "$r"
+        \\  git -C "$r" config user.email t@t
+        \\  git -C "$r" config user.name t
+        \\  git -C "$r" config commit.gpgsign false
+        \\  printf 'x\n' > "$r/f.txt" && git -C "$r" add f.txt && git -C "$r" commit -qm base
+        \\done
+        \\printf 'diff_context = 7\ncommand.j = echo one\ncommit_graph_scope = all\n' > one/.git/ziggity.ini
+        \\printf 'diff_context = 9\nrefresh_interval_secs = 30\n' > two/.git/ziggity.ini
+        \\head -c 70000 /dev/zero | tr '\0' '#' > broken/.git/ziggity.ini
+        \\git -C one worktree add -q ../one-wt -b wt
+    );
+    const one = try std.fs.path.join(a, &.{ dir_path, "one" });
+    defer a.free(one);
+    const two = try std.fs.path.join(a, &.{ dir_path, "two" });
+    defer a.free(two);
+    const three = try std.fs.path.join(a, &.{ dir_path, "three" });
+    defer a.free(three);
+    const broken = try std.fs.path.join(a, &.{ dir_path, "broken" });
+    defer a.free(broken);
+    const one_wt = try std.fs.path.join(a, &.{ dir_path, "one-wt" });
+    defer a.free(one_wt);
+
+    // An app started in `one`: a real Git and that repository's config, as
+    // `App.init` leaves them.
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, one);
+    defer app.git.deinit();
+    app.config = try config_mod.Config.load(a, tio, &env, app.git.root, app.git.git_dir);
+    app.commit_graph_all = app.config.commit_graph_scope == .all;
+    try std.testing.expectEqual(@as(u8, 7), app.config.diff_context);
+    try std.testing.expectEqual(@as(usize, 1), app.config.custom_count);
+    try std.testing.expect(app.commit_graph_all);
+
+    // Into `two`: its file replaces the settings of `one`, custom command
+    // included, and the ticker's cadence follows.
+    try app.reRootTo(two, false);
+    try std.testing.expect(std.mem.endsWith(u8, app.git.root, "/two"));
+    try std.testing.expectEqual(@as(u8, 9), app.config.diff_context);
+    try std.testing.expectEqual(@as(usize, 0), app.config.custom_count);
+    try std.testing.expectEqual(@as(u32, 30_000), app.refresh_interval_ms.load(.acquire));
+    // `one` opens the commit graph on every branch and `two` leaves the default
+    // (the current branch), so the viewer's scope follows.
+    try std.testing.expect(!app.commit_graph_all);
+
+    // Into `three`, which has no file: the defaults, with nothing left over.
+    try app.reRootTo(three, false);
+    try std.testing.expectEqual(@as(u8, 3), app.config.diff_context);
+    try std.testing.expectEqual(@as(u32, 10_000), app.refresh_interval_ms.load(.acquire));
+
+    // A toggle made during the session survives a switch between repositories
+    // whose configs agree on its default.
+    app.commit_graph_all = true;
+    try app.reRootTo(two, false);
+    try std.testing.expect(app.commit_graph_all);
+
+    // A config that cannot be loaded cancels the switch and changes nothing.
+    try app.reRootTo(broken, false);
+    try std.testing.expect(std.mem.endsWith(u8, app.git.root, "/two"));
+    try std.testing.expectEqual(@as(u8, 9), app.config.diff_context);
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "cannot load the config for "));
+
+    // Back into `one`: its settings again.
+    try app.reRootTo(one, false);
+    try std.testing.expectEqual(@as(u8, 7), app.config.diff_context);
+    try std.testing.expectEqual(@as(usize, 1), app.config.custom_count);
+    try std.testing.expectEqualStrings("echo one", app.config.custom_commands[0].command());
+
+    // A linked worktree shares the repository's file, so the config is kept as
+    // it is: the marker below would not survive a reload.
+    app.config.diff_context = 42;
+    try app.reRootTo(one_wt, false);
+    try std.testing.expect(std.mem.endsWith(u8, app.git.root, "/one-wt"));
+    try std.testing.expectEqual(@as(u8, 42), app.config.diff_context);
 }
 
 test "merge commit's per-file preview shows the brought-in file (issue #22 follow-up)" {

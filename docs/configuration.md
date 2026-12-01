@@ -5,14 +5,41 @@ Every setting, key and color. The [README](../README.md) carries the summary.
 Ziggity loads its defaults, then reads (each overriding the previous):
 
 1. the path in `ZIGGITY_CONFIG`
-2. `<repo>/.ziggity.ini`
+2. `<repo>/.git/ziggity.ini`
 
 There is **no** auto loaded global file (no `~/.config/ziggity/`, no XDG
 path). To apply settings everywhere, point `ZIGGITY_CONFIG` at a file from
 your shell profile, e.g.
 `export ZIGGITY_CONFIG="$HOME/.config/ziggity/config.ini"`, and a repo's
-`.ziggity.ini` overrides those per repo. Without any file, settings fall back
-to per repo auto detection (notably the editor).
+`.git/ziggity.ini` overrides those per repo. Without any file, settings fall
+back to per repo auto detection (notably the editor).
+
+## Per repo config
+
+A repo's own settings go in `ziggity.ini` inside its git directory:
+`<repo>/.git/ziggity.ini`. The file is never read from the working tree.
+
+Some settings are shell commands: `command.<key>` binds any key to one, and
+`ai.command` and `editor_command` are run as typed. A file in the working tree
+arrives with any clone or checked out branch, so reading the config there would
+let whoever wrote a repository choose the commands run by whoever opens it.
+Nothing git transfers can put a file in the git directory, so the file there is
+always your own, exactly like the repo's `config` and hooks.
+
+- All worktrees of a repository share the one file in the main `.git`
+  directory. A submodule has its own, in its own git directory.
+  `git rev-parse --git-common-dir` prints the directory if you are not sure.
+- Switching to another repository from inside ziggity (the recent repositories
+  list, entering or leaving a submodule) loads that repository's file on top of
+  your `ZIGGITY_CONFIG`, or the latter alone if it has none, so one
+  repository's settings never follow you into the next. Moving between
+  worktrees of one repository keeps the config as it is.
+- A relative `ai.commit.instructions` or `ai.pr.instructions` path in it
+  resolves against that directory, as in any config file: `./pr.md` is
+  `.git/pr.md`, and `../docs/pr.md` is `docs/pr.md` in the main working tree.
+- A `.ziggity.ini` in the working tree, where this file used to live, is not
+  read. ziggity points it out once at startup while it is still there. To keep
+  its settings, move it: `mv .ziggity.ini .git/ziggity.ini`.
 
 ## All settings (annotated `.ini`)
 
@@ -80,7 +107,7 @@ ai.commit.style_defaults = true
 # stays small. It is opt-in: UNSET LOADS NOTHING. Set this to the file's path to
 # enable it. A relative path resolves against the directory of THIS config file
 # (so `./commit-instructions.md` means "next to this .ini", whether it is the
-# repo's .ziggity.ini or a global ZIGGITY_CONFIG); an absolute path is used
+# repo's .git/ziggity.ini or a global ZIGGITY_CONFIG); an absolute path is used
 # as-is. There is no hidden search of other locations.
 ai.commit.instructions =            # e.g. ./commit-instructions.md
 # The file is injected into the AI prompt AFTER the built-in rules, so it takes
@@ -344,8 +371,10 @@ command.ctrl+t = ctags -R .
 ```
 
 Custom commands take precedence over built in bindings and only run when you
-press their key, so a repo local `.ziggity.ini` cannot run anything on its
-own.
+press their key. Because they can take over any key, including the ones you
+navigate with, they are only ever read from your own files: `ZIGGITY_CONFIG`
+and the repo's `.git/ziggity.ini`, never from the working tree (see
+[Per repo config](#per-repo-config)).
 
 ## Staging Layout (`staging_split`)
 
