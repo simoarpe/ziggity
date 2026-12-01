@@ -665,6 +665,18 @@ pub const Config = struct {
             if (parseBool(value)) |on| self.highlight_conventional_commits = on;
             return;
         }
+        if (std.mem.eql(u8, key, "highlight_word_diff")) {
+            if (parseBool(value)) |on| self.highlight_word_diff = on;
+            return;
+        }
+        if (std.mem.eql(u8, key, "wrap_diff")) {
+            if (parseBool(value)) |on| self.wrap_diff = on;
+            return;
+        }
+        if (std.mem.eql(u8, key, "switch_tabs_with_panel_keys")) {
+            if (parseBool(value)) |on| self.switch_tabs_with_panel_keys = on;
+            return;
+        }
         if (std.mem.eql(u8, key, "ai_command")) {
             self.ai_command.set(value);
             return;
@@ -1145,6 +1157,49 @@ test "footer_hint_rows defaults to 1 and parses a number, 0, or full" {
 
     cfg.applyBytes("footer_hint_rows = nonsense"); // bad value: unchanged
     try std.testing.expectEqual(model.FooterHintWrap.full, cfg.footer_hint_rows);
+}
+
+test "every on/off, choice and number setting is read from the config file under its own name" {
+    // A setting declared on `Config` with no branch in `applyEntry` is dropped
+    // without a word, so this walks the fields instead of listing them. The
+    // grouped settings (`key.*`, `color.*`, `skip_confirm.*`, `ai.*`, the editor)
+    // have their own tests.
+    // Fields the loader fills in on its own; no config key sets them.
+    const internal = [_][]const u8{ "legacy_repo_config", "custom_count" };
+    const info = @typeInfo(Config).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        const is_internal = comptime for (internal) |n| {
+            if (std.mem.eql(u8, n, name)) break true;
+        } else false;
+        if (is_internal) continue;
+
+        const defaults: Config = .{};
+        var cfg: Config = .{};
+        var buf: [128]u8 = undefined;
+        errdefer std.debug.print("config key not read: {s}\n", .{name});
+        switch (@typeInfo(T)) {
+            .bool => {
+                const want = !@field(defaults, name);
+                cfg.applyBytes(try std.fmt.bufPrint(&buf, "{s} = {}", .{ name, want }));
+                try std.testing.expectEqual(want, @field(cfg, name));
+            },
+            .@"enum" => {
+                const other: ?T = comptime for (std.enums.values(T)) |v| {
+                    if (v != @field(Config{}, name)) break v;
+                } else null;
+                if (other) |want| {
+                    cfg.applyBytes(try std.fmt.bufPrint(&buf, "{s} = {s}", .{ name, @tagName(want) }));
+                    try std.testing.expectEqual(want, @field(cfg, name));
+                }
+            },
+            .int => {
+                const want = @field(defaults, name) + 1;
+                cfg.applyBytes(try std.fmt.bufPrint(&buf, "{s} = {d}", .{ name, want }));
+                try std.testing.expectEqual(want, @field(cfg, name));
+            },
+            else => {},
+        }
+    }
 }
 
 test "config parser stores custom commands bound to keys" {

@@ -16,6 +16,16 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- `wrap_diff = true` in the config file now takes effect, so the diff panels
+  can start with long lines wrapped. The setting was documented but never read,
+  which left `ctrl+w` on every launch as the only way to turn wrapping on. Two
+  more documented settings had the same problem and now work too:
+  `highlight_word_diff = false` and `switch_tabs_with_panel_keys = false`. All
+  three are now listed in `docs/configuration.md`. When you switch to a
+  repository whose config sets a different `wrap_diff`, the diff panels follow
+  it; otherwise a `ctrl+w` choice carries over.
+
 ## [0.71.0] - 2026-12-01
 
 ### Changed

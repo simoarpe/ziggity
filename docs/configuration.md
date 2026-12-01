@@ -68,6 +68,16 @@ commit_body_guide = 72
 # list: type in accent, scope muted, breaking `!` in red. Default on.
 highlight_conventional_commits = true
 
+# In a removed line and the added line that replaces it, give just the words
+# that changed a stronger background, on top of the line color. Default on;
+# false colors whole lines only.
+highlight_word_diff = true
+
+# Wrap long lines in the diff panels to the panel width instead of cutting them
+# off at the right edge. This is how ziggity starts; `ctrl+w` still switches it
+# for the session. Default off, where `H` and `L` pan across a long line.
+wrap_diff = false
+
 # Run the repo's prepare-commit-msg hook when the commit dialog opens and
 # prefill the message from its output (e.g. a ticket prefix derived from the
 # branch), matching an interactive commit. Default on; false skips the hook.
@@ -202,6 +212,11 @@ staging_split = auto               # staging layout: off | on | auto (default)
 # files) in directory-tree mode instead of a flat list, so you don't have to
 # press ` on every launch. Default off; ` still toggles it at runtime.
 show_file_tree = false
+
+# Pressing the number key of the panel that already has focus moves to its next
+# tab, so `3` walks Local, Remotes and Tags. Default on; false makes a number
+# key only focus its panel.
+switch_tabs_with_panel_keys = true
 
 # Show each local branch's pull/merge request status in the Branches panel as a
 # state coloured #<number>, fetched in the background via the host CLI (gh for

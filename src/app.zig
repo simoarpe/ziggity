@@ -3973,7 +3973,9 @@ pub const App = struct {
     main_scroll: usize = 0,
     /// Soft-wrap long diff lines to the view width instead of truncating them.
     /// Initialized from `config.wrap_diff`; `ctrl+w` toggles it for the session
-    /// and it applies to every diff panel (preview, staging, fullscreen).
+    /// and it applies to every diff panel (preview, staging, fullscreen). A
+    /// switch to a repository whose config sets a different default follows
+    /// that default (see `adoptConfig`).
     wrap_diff: bool = false,
     /// Horizontal scroll offset (cells) of the main diff / active staging pane,
     /// so lines wider than the panel can be read with H/L. Reset to 0 whenever
@@ -8382,14 +8384,18 @@ pub const App = struct {
     }
 
     /// Replace the configuration with the one loaded for another repository (see
-    /// `reRootTo`). The commit-graph viewer's scope starts from a configured
-    /// default and is then toggled for the session: it keeps the user's current
-    /// choice unless the new configuration sets a different default than the old
-    /// one did. (The file-list view is reset from the config on every switch, by
-    /// `resetRepoState`.)
+    /// `reRootTo`). The commit-graph viewer's scope and the diff line wrap each
+    /// start from a configured default and are then toggled for the session:
+    /// they keep the user's current choice unless the new configuration sets a
+    /// different default than the old one did. (The file-list view is reset from
+    /// the config on every switch, by `resetRepoState`.)
     fn adoptConfig(self: *App, cfg: config_mod.Config) void {
         if (cfg.commit_graph_scope != self.config.commit_graph_scope)
             self.commit_graph_all = cfg.commit_graph_scope == .all;
+        if (cfg.wrap_diff != self.config.wrap_diff and cfg.wrap_diff != self.wrap_diff) {
+            self.wrap_diff = cfg.wrap_diff;
+            self.clearReviewSelection(); // row indices change between wrapped and not
+        }
         self.config = cfg;
         self.legacy_config_notice = cfg.legacy_repo_config;
         self.publishTimerIntervals();
@@ -21411,7 +21417,7 @@ test "switching repositories loads the config of the repository switched to" {
         \\  git -C "$r" config commit.gpgsign false
         \\  printf 'x\n' > "$r/f.txt" && git -C "$r" add f.txt && git -C "$r" commit -qm base
         \\done
-        \\printf 'diff_context = 7\ncommand.j = echo one\ncommit_graph_scope = all\n' > one/.git/ziggity.ini
+        \\printf 'diff_context = 7\ncommand.j = echo one\ncommit_graph_scope = all\nwrap_diff = true\n' > one/.git/ziggity.ini
         \\printf 'diff_context = 9\nrefresh_interval_secs = 30\n' > two/.git/ziggity.ini
         \\head -c 70000 /dev/zero | tr '\0' '#' > broken/.git/ziggity.ini
         \\git -C one worktree add -q ../one-wt -b wt
@@ -21436,9 +21442,11 @@ test "switching repositories loads the config of the repository switched to" {
     defer app.git.deinit();
     app.config = try config_mod.Config.load(a, tio, &env, app.git.root, app.git.git_dir);
     app.commit_graph_all = app.config.commit_graph_scope == .all;
+    app.wrap_diff = app.config.wrap_diff;
     try std.testing.expectEqual(@as(u8, 7), app.config.diff_context);
     try std.testing.expectEqual(@as(usize, 1), app.config.custom_count);
     try std.testing.expect(app.commit_graph_all);
+    try std.testing.expect(app.wrap_diff);
 
     // Into `two`: its file replaces the settings of `one`, custom command
     // included, and the ticker's cadence follows.
@@ -21448,8 +21456,10 @@ test "switching repositories loads the config of the repository switched to" {
     try std.testing.expectEqual(@as(usize, 0), app.config.custom_count);
     try std.testing.expectEqual(@as(u32, 30_000), app.refresh_interval_ms.load(.acquire));
     // `one` opens the commit graph on every branch and `two` leaves the default
-    // (the current branch), so the viewer's scope follows.
+    // (the current branch), so the viewer's scope follows. The same goes for
+    // the diff line wrap, which `one` turns on and `two` leaves off.
     try std.testing.expect(!app.commit_graph_all);
+    try std.testing.expect(!app.wrap_diff);
 
     // Into `three`, which has no file: the defaults, with nothing left over.
     try app.reRootTo(three, false);
@@ -21459,8 +21469,10 @@ test "switching repositories loads the config of the repository switched to" {
     // A toggle made during the session survives a switch between repositories
     // whose configs agree on its default.
     app.commit_graph_all = true;
+    app.wrap_diff = true;
     try app.reRootTo(two, false);
     try std.testing.expect(app.commit_graph_all);
+    try std.testing.expect(app.wrap_diff);
 
     // A config that cannot be loaded cancels the switch and changes nothing.
     try app.reRootTo(broken, false);
