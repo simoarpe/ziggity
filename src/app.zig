@@ -3923,6 +3923,15 @@ pub const App = struct {
     dialog_scroll: usize = 0,
     dialog_body: [512][]const u8 = @splat(""),
     dialog_body_len: usize = 0,
+    /// The text each recorded row (`dialog_row_src`) and body line
+    /// (`dialog_body_src`) was cut from when the dialog wrapped it to its width,
+    /// or "" when unknown. A wrapped row is a slice of its source, so the source
+    /// still holds what sat between two neighboring rows: a space (wrapped at a
+    /// word boundary), nothing (a long word split), or a real newline. A copy
+    /// joins rows with that instead of a newline per row (see `dialogGapAfter`),
+    /// so wrapping to the dialog's width does not end up in the copied text.
+    dialog_row_src: [256][]const u8 = @splat(""),
+    dialog_body_src: [512][]const u8 = @splat(""),
     /// App-owned backing for the confirmation prompt text, so the rendered rows
     /// recorded for mouse selection stay valid after the draw call returns
     /// (a stack buffer would dangle when the selection is copied between frames).
@@ -6648,20 +6657,36 @@ pub const App = struct {
         self.dialog_origin_y = origin_y;
         self.dialog_row_count = @min(rows, self.dialog_rows.len);
         for (self.dialog_rows[0..self.dialog_row_count]) |*r| r.* = "";
+        for (self.dialog_row_src[0..self.dialog_row_count]) |*r| r.* = "";
         self.dialog_body_len = 0;
         self.dialog_fixed = 0;
         self.dialog_body_view = 0;
         self.dialog_scroll = 0;
     }
 
+    /// Where a dialog body's lines were cut from (see `dialog_body_src`).
+    pub const DialogSources = union(enum) {
+        /// Unknown: a copy joins these lines with newlines.
+        none,
+        /// Every line is a slice of this one text.
+        shared: []const u8,
+        /// One source per line, parallel to the body.
+        each: []const []const u8,
+    };
+
     /// Register the scrolling part of the dialog being drawn (see `dialog_body`):
     /// `fixed` rows above it do not scroll, it shows `view` rows, and its first
     /// visible line is `body[scroll]`. Call it after clamping the scroll and
     /// before drawing the body rows. The lines are borrowed, like the rows
     /// recorded by `setDialogRow`: they must point into text the App owns.
-    pub fn setDialogBody(self: *App, fixed: usize, view: usize, scroll: usize, body: []const []const u8) void {
+    pub fn setDialogBody(self: *App, fixed: usize, view: usize, scroll: usize, body: []const []const u8, sources: DialogSources) void {
         const n = @min(body.len, self.dialog_body.len);
         @memcpy(self.dialog_body[0..n], body[0..n]);
+        for (self.dialog_body_src[0..n], 0..) |*src, i| src.* = switch (sources) {
+            .none => "",
+            .shared => |text| text,
+            .each => |list| if (i < list.len) list[i] else "",
+        };
         self.dialog_body_len = n;
         self.dialog_fixed = fixed;
         self.dialog_body_view = view;
@@ -6683,6 +6708,36 @@ pub const App = struct {
             return if (doc < self.dialog_row_count) self.dialog_rows[doc] else "";
         const line = doc - self.dialog_fixed;
         return if (line < self.dialog_body_len) self.dialog_body[line] else "";
+    }
+
+    /// The text document row `doc` was wrapped from, or "" when unknown.
+    fn dialogDocSource(self: *const App, doc: usize) []const u8 {
+        if (self.dialog_body_len == 0 or doc < self.dialog_fixed)
+            return if (doc < self.dialog_row_count) self.dialog_row_src[doc] else "";
+        const line = doc - self.dialog_fixed;
+        return if (line < self.dialog_body_len) self.dialog_body_src[line] else "";
+    }
+
+    /// What a copy puts between document row `doc` and the next one. When both
+    /// were wrapped from the same text and follow each other in it, that is
+    /// whatever the text holds between them: a space where the dialog wrapped
+    /// at a word boundary, nothing where it split a long word, a newline where
+    /// the text itself breaks the line. So the copy reads as the original, not
+    /// as the dialog happened to wrap it. Otherwise (no known source, or rows
+    /// from different texts) it is a newline.
+    fn dialogGapAfter(self: *const App, doc: usize) []const u8 {
+        const source = self.dialogDocSource(doc);
+        const next_source = self.dialogDocSource(doc + 1);
+        if (source.len == 0 or source.ptr != next_source.ptr or source.len != next_source.len) return "\n";
+        const row = self.dialogDocText(doc);
+        const next = self.dialogDocText(doc + 1);
+        // Both rows must lie inside the source, the next one at or after this
+        // one's end; only then are the bytes between them the source's own.
+        const base = @intFromPtr(source.ptr);
+        const row_start = @intFromPtr(row.ptr);
+        const next_start = @intFromPtr(next.ptr);
+        if (row_start < base or next_start < row_start + row.len or next_start + next.len > base + source.len) return "\n";
+        return source[row_start + row.len - base .. next_start - base];
     }
 
     /// One past the last document row.
@@ -6726,6 +6781,11 @@ pub const App = struct {
     /// Record the text rendered on content row `idx` so it can be selected/copied.
     pub fn setDialogRow(self: *App, idx: usize, text: []const u8) void {
         if (idx < self.dialog_row_count) self.dialog_rows[idx] = text;
+    }
+
+    /// Record the text content row `idx` was wrapped from (see `dialog_row_src`).
+    pub fn setDialogRowSource(self: *App, idx: usize, source: []const u8) void {
+        if (idx < self.dialog_row_count) self.dialog_row_src[idx] = source;
     }
 
     const DialogRange = struct { sr: usize, sc: usize, er: usize, ec: usize };
@@ -6776,10 +6836,11 @@ pub const App = struct {
         return .{ .row = doc, .col = @min(wc, self.dialogDocText(doc).len) };
     }
 
-    /// Copy the current dialog selection to the system clipboard, joining
-    /// rendered rows with newlines (partial on the first/last row). The rows are
-    /// document rows, so a selection grown by scrolling includes the lines that
-    /// are no longer on screen.
+    /// Copy the current dialog selection to the system clipboard (partial on the
+    /// first/last row). Rows are joined with what their source text holds
+    /// between them (see `dialogGapAfter`), or a newline when that is unknown.
+    /// The rows are document rows, so a selection grown by scrolling includes
+    /// the lines that are no longer on screen.
     fn copyDialogSelection(self: *App) !void {
         const r = self.dialogSelRange();
         var buf: std.ArrayList(u8) = .empty;
@@ -6791,7 +6852,7 @@ pub const App = struct {
             const lo = @min(if (doc == r.sr) r.sc else 0, text.len);
             const hi = @min(if (doc == r.er) r.ec else text.len, text.len);
             if (hi > lo) try buf.appendSlice(self.allocator, text[lo..hi]);
-            if (doc != r.er) try buf.append(self.allocator, '\n');
+            if (doc != r.er) try buf.appendSlice(self.allocator, self.dialogGapAfter(doc));
         }
         if (buf.items.len == 0) {
             buf.deinit(self.allocator);
@@ -18915,7 +18976,7 @@ test "dialog text is mouse-selectable and copies to the clipboard" {
 fn testRenderScrollingDialog(app: *App, body: []const []const u8, scroll: usize) void {
     app.beginDialogGrid(2, 3, 5);
     app.setDialogRow(0, "Header");
-    app.setDialogBody(1, 3, scroll, body);
+    app.setDialogBody(1, 3, scroll, body, .none);
     for (0..3) |i| {
         if (scroll + i < body.len) app.setDialogRow(1 + i, body[scroll + i]);
     }
@@ -18975,6 +19036,87 @@ test "a dialog drag-selection survives the wheel and copies the lines scrolled o
     _ = try app.handleMouse(.{ .col = 2 + 1, .row = 3 + 4, .button = .left, .mods = .{}, .type = .drag }); // the footer row
     _ = try app.handleMouse(.{ .col = 2 + 1, .row = 3 + 4, .button = .left, .mods = .{}, .type = .release });
     try std.testing.expectEqualStrings("Header\nline zero\nline one\nline two\nline three\nline four\nline five", app.clipboard_request.?);
+}
+
+/// The slice of `text` that reads `part` (a wrapped row is a slice of its source).
+fn testSliceOf(text: []const u8, part: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, text, part).?;
+    return text[at .. at + part.len];
+}
+
+test "a dialog copy rejoins wrapped rows as the source text reads" {
+    const allocator = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer deinitTestApp(&app);
+
+    // A body as the dialog would wrap it: at spaces (the space is dropped from
+    // the rows), across a blank line, and through the middle of a long word.
+    const source = "The quick brown fox jumps over the lazy dog.\n\nSecond paragraph, with a supercalifragilistic word.";
+    const blank_at = std.mem.indexOf(u8, source, "\n\n").? + 1;
+    const body = [_][]const u8{
+        testSliceOf(source, "The quick brown"),
+        testSliceOf(source, "fox jumps over"),
+        testSliceOf(source, "the lazy dog."),
+        source[blank_at..blank_at], // the blank line
+        testSliceOf(source, "Second paragraph,"),
+        testSliceOf(source, "with a supercalifrag"),
+        testSliceOf(source, "ilistic word."),
+    };
+    app.mode = .pr_preview;
+    app.pr_doc_scroll = 0;
+    app.pr_doc_max_scroll = body.len - 3;
+    const render = struct {
+        fn call(ap: *App, rows: []const []const u8, src: []const u8) void {
+            ap.beginDialogGrid(2, 3, 5);
+            ap.setDialogRow(0, "Header");
+            ap.setDialogBody(1, 3, ap.pr_doc_scroll, rows, .{ .shared = src });
+            for (0..3) |i| if (ap.pr_doc_scroll + i < rows.len) ap.setDialogRow(1 + i, rows[ap.pr_doc_scroll + i]);
+        }
+    }.call;
+    render(&app, &body, source);
+
+    // From "quick" on the first row, wheel down twice with the button held,
+    // then release nine columns into the last row ("ilistic w").
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 1, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 9, .row = 3 + 3, .button = .left, .mods = .{}, .type = .drag });
+    _ = try app.handleMouse(.{ .col = 2 + 9, .row = 3 + 3, .button = .wheel_down, .mods = .{}, .type = .press });
+    render(&app, &body, source);
+    _ = try app.handleMouse(.{ .col = 2 + 9, .row = 3 + 3, .button = .wheel_down, .mods = .{}, .type = .press });
+    render(&app, &body, source);
+    try std.testing.expectEqual(@as(usize, 4), app.pr_doc_scroll);
+    _ = try app.handleMouse(.{ .col = 2 + 9, .row = 3 + 3, .button = .left, .mods = .{}, .type = .release });
+
+    // The copy is that exact stretch of the source: spaces where rows were
+    // wrapped, the blank line as it is, and no break inside the split word.
+    const end = std.mem.indexOf(u8, source, "ilistic").? + 9;
+    try std.testing.expectEqualStrings(source[4..end], app.clipboard_request.?);
+    try std.testing.expectEqualStrings("quick brown fox jumps over the lazy dog.\n\nSecond paragraph, with a supercalifragilistic w", app.clipboard_request.?);
+
+    // A row with no known source (the header) still joins with a newline.
+    app.pr_doc_scroll = 0;
+    render(&app, &body, source);
+    _ = try app.handleMouse(.{ .col = 2 + 0, .row = 3 + 0, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 3, .row = 3 + 2, .button = .left, .mods = .{}, .type = .drag });
+    _ = try app.handleMouse(.{ .col = 2 + 3, .row = 3 + 2, .button = .left, .mods = .{}, .type = .release });
+    try std.testing.expectEqualStrings("Header\nThe quick brown fox", app.clipboard_request.?);
+
+    // Fixed rows wrapped from one text (a title, a prompt) rejoin the same way,
+    // and rows from different texts (two command log entries) keep the newline.
+    const first = "git commit --message first";
+    const second = "git push";
+    app.mode = .command_log;
+    app.beginDialogGrid(2, 3, 3);
+    app.setDialogRow(0, testSliceOf(first, "git commit"));
+    app.setDialogRowSource(0, first);
+    app.setDialogRow(1, testSliceOf(first, "--message first"));
+    app.setDialogRowSource(1, first);
+    app.setDialogRow(2, second);
+    app.setDialogRowSource(2, second);
+    _ = try app.handleMouse(.{ .col = 2 + 0, .row = 3 + 0, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 8, .row = 3 + 2, .button = .left, .mods = .{}, .type = .drag });
+    _ = try app.handleMouse(.{ .col = 2 + 8, .row = 3 + 2, .button = .left, .mods = .{}, .type = .release });
+    try std.testing.expectEqualStrings("git commit --message first\ngit push", app.clipboard_request.?);
 }
 
 test "the wheel still clears a selection when no drag is in progress or the dialog has no scrolling body" {

@@ -2668,6 +2668,7 @@ fn drawHelpPopup(root: vaxis.Window, app: *app_mod.App) void {
 
     const HelpLine = struct { text: []const u8, header: bool, focus: bool };
     var wrapped: [512]HelpLine = undefined;
+    var sources: [wrapped.len][]const u8 = undefined; // the help line each row was wrapped from
     var total: usize = 0;
     // The first wrapped-line index of the section matching the current context,
     // so the dialog can open scrolled to it. A search turns it off (the view
@@ -2680,6 +2681,7 @@ fn drawHelpPopup(root: vaxis.Window, app: *app_mod.App) void {
         if (line.len == 0) {
             if (total < wrapped.len) {
                 wrapped[total] = .{ .text = "", .header = false, .focus = false };
+                sources[total] = "";
                 total += 1;
             }
             continue;
@@ -2692,6 +2694,7 @@ fn drawHelpPopup(root: vaxis.Window, app: *app_mod.App) void {
             if (total >= wrapped.len) break;
             if (is_focus and focus_start == null) focus_start = total;
             wrapped[total] = .{ .text = s, .header = header, .focus = is_focus };
+            sources[total] = line;
             total += 1;
         }
     }
@@ -2766,7 +2769,7 @@ fn drawHelpPopup(root: vaxis.Window, app: *app_mod.App) void {
         // drawPrPreviewPopup).
         var texts: [wrapped.len][]const u8 = undefined;
         for (wrapped[0..total], texts[0..total]) |wl, *t| t.* = wl.text;
-        app.setDialogBody(0, content_rows, start, texts[0..total]);
+        app.setDialogBody(0, content_rows, start, texts[0..total], .{ .each = sources[0..total] });
     }
     var row: u16 = 0;
     for (wrapped[start..total], start..) |wl, abs| {
@@ -2908,6 +2911,7 @@ fn drawCommandLogPopup(root: vaxis.Window, app: *app_mod.App) void {
     // a scrolled window of them with the newest at the bottom.
     const cw = win.width;
     var vis: [512][]const u8 = undefined;
+    var sources: [vis.len][]const u8 = undefined; // the log entry each row was wrapped from
     var total: usize = 0;
     for (log) |entry| {
         var segs: [16][]const u8 = undefined;
@@ -2915,13 +2919,14 @@ fn drawCommandLogPopup(root: vaxis.Window, app: *app_mod.App) void {
         for (segs[0..n]) |s| {
             if (total >= vis.len) break;
             vis[total] = s;
+            sources[total] = entry;
             total += 1;
         }
     }
     const avail: usize = footer_row; // content rows above the footer
     app.command_log_max_scroll = total -| avail;
     app.command_log_scroll = @min(app.command_log_scroll, app.command_log_max_scroll);
-    app.setDialogBody(0, avail, app.command_log_scroll, vis[0..total]); // see drawPrPreviewPopup
+    app.setDialogBody(0, avail, app.command_log_scroll, vis[0..total], .{ .each = sources[0..total] }); // see drawPrPreviewPopup
     var idx: usize = app.command_log_scroll;
     var row: u16 = 0;
     while (idx < total and row < footer_row) : (idx += 1) {
@@ -2968,7 +2973,7 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
             var row: u16 = 0;
             for (segs[0..n]) |seg| {
                 if (row >= footer_row) break;
-                drawDialogRow(win, app, row, seg, st.warning);
+                drawWrappedRow(win, app, row, seg, text, st.warning);
                 row += 1;
             }
         } else {
@@ -2998,7 +3003,7 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
         const tn = wrapText(app.pr_doc_title, cw, &tl);
         for (tl[0..tn]) |l| {
             if (hr < footer_row) {
-                drawDialogRow(win, app, hr, l, st.bottom_accent);
+                drawWrappedRow(win, app, hr, l, app.pr_doc_title, st.bottom_accent);
                 hr += 1;
             }
         }
@@ -3015,7 +3020,9 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
     while (lines.next()) |ln| {
         if (ln.len == 0) {
             if (total < vis.len) {
-                vis[total] = "";
+                // The empty slice at this line's place in the body (not a
+                // literal ""), so a copy can tell what the body holds around it.
+                vis[total] = ln;
                 total += 1;
             }
             continue;
@@ -3033,7 +3040,9 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
     app.pr_doc_scroll = @min(app.pr_doc_scroll, app.pr_doc_max_scroll);
     // Every body line, so a drag-selection survives the wheel and can copy the
     // lines that scrolled out of view.
-    app.setDialogBody(hr, avail, app.pr_doc_scroll, vis[0..total]);
+    // Every row is a slice of the body, which lets the copy rejoin wrapped rows
+    // as the body itself reads (see `drawWrappedRow`).
+    app.setDialogBody(hr, avail, app.pr_doc_scroll, vis[0..total], .{ .shared = app.pr_doc_body });
     var idx: usize = app.pr_doc_scroll;
     var row: u16 = hr;
     while (idx < total and row < footer_row) : (idx += 1) {
@@ -3067,7 +3076,7 @@ fn drawOperationPopup(root: vaxis.Window, app: *app_mod.App) void {
     const cmd_n = wrapText(app.op_command, cw, &cmd_lines);
     var row: u16 = 0;
     for (cmd_lines[0..cmd_n]) |ln| {
-        drawDialogRow(win, app, row, ln, st.title);
+        drawWrappedRow(win, app, row, ln, app.op_command, st.title);
         row += 1;
     }
 
@@ -3084,7 +3093,7 @@ fn drawOperationPopup(root: vaxis.Window, app: *app_mod.App) void {
     var sum_lines: [4][]const u8 = undefined;
     const sum_n = wrapText(app.op_summary, cw, &sum_lines);
     for (sum_lines[0..sum_n]) |ln| {
-        drawDialogRow(win, app, row, ln, if (app.op_ok) ok_style else fail_style);
+        drawWrappedRow(win, app, row, ln, app.op_summary, if (app.op_ok) ok_style else fail_style);
         row += 1;
     }
 
@@ -3098,7 +3107,7 @@ fn drawOperationPopup(root: vaxis.Window, app: *app_mod.App) void {
         const avail: usize = footer_row - output_top;
         app.op_max_scroll = vis_n -| avail; // clamp target for the key handler
         var idx: usize = @min(app.op_scroll, app.op_max_scroll);
-        app.setDialogBody(output_top, avail, idx, vis[0..vis_n]); // see drawPrPreviewPopup
+        app.setDialogBody(output_top, avail, idx, vis[0..vis_n], .{ .shared = app.op_output }); // see drawPrPreviewPopup
         while (idx < vis_n and row < footer_row) : (idx += 1) {
             // The raw output (e.g. gpg's verification block) in the default
             // foreground so it's legible, not the dim muted grey.
@@ -3602,7 +3611,7 @@ fn drawConfirmPopup(root: vaxis.Window, app: *app_mod.App) void {
     const shown = @min(n, @as(usize, win.height -| 1)); // keep the footer row clear
     // drawDialogRow records each row so the message can be selected and copied
     // with the mouse (drag to select, release to copy), like the other popups.
-    for (lines[0..shown], 0..) |ln, idx| drawDialogRow(win, app, @intCast(idx), ln, st.normal);
+    for (lines[0..shown], 0..) |ln, idx| drawWrappedRow(win, app, @intCast(idx), ln, text, st.normal);
     print(win, win.height -| 1, 0, "(y/enter) confirm   (n/esc) cancel", st.bottom_accent);
 }
 
@@ -6196,6 +6205,14 @@ fn applySgr(style: *vaxis.Style, base: vaxis.Style, params: []const u8) void {
 /// the mouse handler can map clicks to it and copy the span) and render it with
 /// any active selection highlight. Dialog text is plain, so `printAnsi` just
 /// draws it verbatim while shading the selected `[lo, hi)` columns.
+/// `drawDialogRow` for a row that `wrapText` cut from `source`: recording the
+/// source lets a copy rejoin the rows as the original text reads, instead of
+/// with a line break wherever the dialog wrapped it.
+fn drawWrappedRow(win: vaxis.Window, app: *app_mod.App, win_row: u16, text: []const u8, source: []const u8, base: vaxis.Style) void {
+    drawDialogRow(win, app, win_row, text, base);
+    app.setDialogRowSource(win_row, source);
+}
+
 fn drawDialogRow(win: vaxis.Window, app: *app_mod.App, win_row: u16, text: []const u8, base: vaxis.Style) void {
     app.setDialogRow(win_row, text);
     var lo: u16 = 0;
@@ -6980,6 +6997,41 @@ test "side panel width scales with the terminal, no fixed cap" {
         for ([_]u8{ 0, 33, 50, 90, 100 }) |p| {
             const sw = sidePanelWidth(w, p);
             try std.testing.expect(sw <= w);
+        }
+    }
+}
+
+test "wrapText rows are in-order slices of the text, and what lies between them rebuilds it" {
+    // A dialog copy relies on this: it rejoins wrapped rows with whatever the
+    // source holds between them (a space, nothing, or a newline).
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "the quick brown fox jumps over the lazy dog",
+        "a supercalifragilisticexpialidocious word is split mid-word",
+        "line one\nline two\n\nafter a blank line",
+        "two  spaces  between  some  words",
+        "\nstarts with a newline",
+        "x",
+    };
+    for (cases) |text| {
+        for ([_]u16{ 4, 7, 12, 40 }) |width| {
+            var rows: [64][]const u8 = undefined;
+            const n = wrapText(text, width, &rows);
+            var rebuilt: std.ArrayList(u8) = .empty;
+            defer rebuilt.deinit(a);
+            var prev_end: usize = 0;
+            for (rows[0..n], 0..) |row, i| {
+                const start = @intFromPtr(row.ptr) - @intFromPtr(text.ptr);
+                try std.testing.expect(start >= prev_end and start + row.len <= text.len);
+                const gap = text[prev_end..start];
+                if (i == 0) try std.testing.expectEqual(@as(usize, 0), start);
+                // A row break never swallows more than the one space or newline.
+                try std.testing.expect(gap.len <= 1);
+                try rebuilt.appendSlice(a, gap);
+                try rebuilt.appendSlice(a, row);
+                prev_end = start + row.len;
+            }
+            try std.testing.expectEqualStrings(text, rebuilt.items);
         }
     }
 }

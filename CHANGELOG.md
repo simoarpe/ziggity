@@ -37,6 +37,12 @@ Releases before 0.55.0 are listed on the
   the selection, and a copy could never be longer than what was on screen.
 - In the PR description preview, a selection that included the "From ..." line
   (or the failure message) could copy garbled text for that line.
+- Text copied from a dialog with the mouse no longer picks up a line break
+  wherever the dialog wrapped a long line to fit its width. The copy now reads
+  as the original text does: a wrapped line comes out as one line, with its
+  spaces, and real line breaks and blank lines stay as they are. This applies
+  to the PR description preview (title and body), the operation result, the
+  command log, the keybindings help, and the confirmation prompts.
 - Switching to another repository inside ziggity (the recent repositories list,
   entering or leaving a submodule) now loads that repository's config. Before,
   the settings of the repository ziggity was started in stayed in effect, its
