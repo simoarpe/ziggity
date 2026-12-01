@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.72.0] - 2026-12-01
+
 ### Changed
 - Deleting a local branch (`d` on the Local tab) is now a single action that
   always asks first. The menu that made you choose between "Delete branch" and
