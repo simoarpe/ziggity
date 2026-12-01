@@ -9229,10 +9229,12 @@ pub const App = struct {
         const whole_context: u32 = 1_000_000; // far past any real file length
         if (self.staging_active) {
             if (self.staging_path.len == 0 or self.staging_untracked) return null;
-            return self.git.rawFileDiff(self.staging_path, self.staging_staged_view, whole_context) catch null;
+            // Pairs with the staging diff, whose hunks `d` applies back.
+            return self.git.rawFileDiff(self.staging_path, self.staging_staged_view, whole_context, .apply) catch null;
         }
         if (self.reviewCommitFile()) |cf| {
-            return self.git.diffForCommitFile(cf.hash, cf.path, whole_context) catch null;
+            // A commit's file is only read here; show it as the Diff panel does.
+            return self.git.diffForCommitFile(cf.hash, cf.path, whole_context, .read) catch null;
         }
         if (self.diff_base != null) return null;
         if (self.contentFocus() != .files) return null;
@@ -9243,12 +9245,12 @@ pub const App = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
         if (file.has_unstaged) {
-            const d = self.git.rawFileDiff(file.path, false, whole_context) catch return null;
+            const d = self.git.rawFileDiff(file.path, false, whole_context, .read) catch return null;
             defer self.allocator.free(d);
             out.appendSlice(self.allocator, d) catch return null;
         }
         if (file.has_staged) {
-            const d = self.git.rawFileDiff(file.path, true, whole_context) catch return null;
+            const d = self.git.rawFileDiff(file.path, true, whole_context, .read) catch return null;
             defer self.allocator.free(d);
             out.appendSlice(self.allocator, d) catch return null;
         }
@@ -9326,6 +9328,15 @@ pub const App = struct {
             const file = self.selectedFile() orelse return;
             if (!file.tracked or !file.has_unstaged) return self.setMessage("no unstaged changes to discard here", .{});
             if (file.has_staged) return self.setMessage("file is partially staged; discard from the staging view", .{});
+            // This review shows the Diff panel's text, which a textconv driver
+            // converts for reading. A patch built from that is not the file's
+            // content: it fails to apply or, worse, applies and writes the
+            // converted old lines into the file. The staging view shows the
+            // real lines, so send the discard there.
+            const converted = self.git.diffIsConverted(file.path, false, self.config.diff_context) catch
+                return self.setMessage("could not read the file's diff", .{});
+            if (converted)
+                return self.setMessage("this file is shown through a textconv driver; discard from the staging view or the Files panel", .{});
         }
 
         const src = self.activeMainText();
@@ -9409,7 +9420,8 @@ pub const App = struct {
             // stale pre-discard diff before the async refresh lands.
             self.preview_cache.invalidatePrefix(self.allocator, "f:");
             if (self.selectedFile()) |file| {
-                if (self.git.rawFileDiff(file.path, false, self.config.diff_context)) |fresh| {
+                // Stands in for the Diff panel's preview text, so read it the same way.
+                if (self.git.rawFileDiff(file.path, false, self.config.diff_context, .read)) |fresh| {
                     self.allocator.free(self.diff);
                     self.diff = fresh;
                 } else |_| {}
@@ -19569,7 +19581,7 @@ test "file names are literal pathspecs: staging or discarding file[1] leaves fil
 
     // The per-file diff (what the staging view parses and discards from) holds
     // only the named file.
-    const diff = try git.rawFileDiff("file[1]", false, 3);
+    const diff = try git.rawFileDiff("file[1]", false, 3, .apply);
     defer a.free(diff);
     try std.testing.expect(std.mem.indexOf(u8, diff, "precious") == null);
 
@@ -21413,13 +21425,13 @@ test "opt-in discard prompt in the staging view and over the side-by-side review
     try app.handleKey(.{ .codepoint = 'n' });
     try std.testing.expectEqual(Mode.diff_review, app.mode);
     try std.testing.expect(!app.confirm_over_review);
-    const kept = try app.git.rawFileDiff("f.txt", false, 3);
+    const kept = try app.git.rawFileDiff("f.txt", false, 3, .apply);
     defer a.free(kept);
     try std.testing.expect(std.mem.indexOf(u8, kept, "+second") != null);
 
     try app.handleKey(.{ .codepoint = 'd' });
     try app.handleKey(.{ .codepoint = 'y' });
-    const after = try app.git.rawFileDiff("f.txt", false, 3);
+    const after = try app.git.rawFileDiff("f.txt", false, 3, .apply);
     defer a.free(after);
     try std.testing.expectEqualStrings("", after);
     try std.testing.expect(!app.confirm_over_review);
@@ -21740,6 +21752,131 @@ test "line staging works under diff.noprefix (pinned a/ b/ prefixes) (e2e)" {
     const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
     defer a.free(st);
     try std.testing.expectEqualStrings("M  src/f.txt\n", st);
+}
+
+test "staging and custom patches read a textconv file's own lines; reading keeps the conversion (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    // A textconv driver that upper-cases, standing in for a document converter
+    // or pretty-printer: what `git diff` shows is not what the file holds.
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git config diff.upper.textconv 'tr a-z A-Z <'
+        \\printf 'notes.txt diff=upper\n' > .gitattributes
+        \\printf 'alpha\nbeta\n' > notes.txt
+        \\git add -A
+        \\git commit -qm init
+        \\printf 'alpha\nBETA changed\n' > notes.txt
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    try app.refreshFiles();
+    try testSelectFile(&app, "notes.txt");
+
+    // The staging view shows the file's own lines, not the driver's output...
+    try staging_mod.openStaging(&app);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "-beta\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+BETA changed\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "ALPHA") == null);
+    // ...so the hunk applies (the converted text fails with "patch does not apply").
+    app.staging_cursor = staging_mod.stagingFirstLine(&app);
+    try staging_mod.applyStagingSelection(&app);
+    {
+        const st = try testGitOut(&app, a, &.{ "status", "--porcelain" });
+        defer a.free(st);
+        try std.testing.expectEqualStrings("M  notes.txt\n", st);
+    }
+    // Fetched for reading (the review's whole-file view), the conversion stays.
+    const read = try app.git.rawFileDiff("notes.txt", true, 3, .read);
+    defer a.free(read);
+    try std.testing.expect(std.mem.indexOf(u8, read, "+BETA CHANGED\n") != null);
+
+    // The same split for a commit's file: a custom patch is built from the real
+    // lines, while reading it shows the conversion.
+    try testRunSetup(a, tio, &env, dir_path, "git commit -qm change");
+    const head = try testGitOut(&app, a, &.{ "rev-parse", "HEAD" });
+    defer a.free(head);
+    const hash = std.mem.trim(u8, head, " \n");
+    const applyable = try app.git.diffForCommitFile(hash, "notes.txt", 3, .apply);
+    defer a.free(applyable);
+    try std.testing.expect(std.mem.indexOf(u8, applyable, "+BETA changed\n") != null);
+    const shown = try app.git.diffForCommitFile(hash, "notes.txt", 3, .read);
+    defer a.free(shown);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "+BETA CHANGED\n") != null);
+}
+
+test "the review refuses to discard a hunk shown through a textconv driver (e2e)" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    // The new line is digits, which the upper-casing driver leaves alone, while
+    // the old line is not: the converted hunk would reverse-apply cleanly and
+    // put "OLD LINE" in the file where "old line" belongs.
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git config diff.upper.textconv 'tr a-z A-Z <'
+        \\printf 'notes.txt diff=upper\n' > .gitattributes
+        \\printf '123\nold line\n' > notes.txt
+        \\git add -A
+        \\git commit -qm init
+        \\printf '123\n456\n' > notes.txt
+    );
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.git = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer app.git.deinit();
+    defer app.data.deinit(a);
+    try app.refreshFiles();
+    try testSelectFile(&app, "notes.txt");
+    app.focus = .files;
+
+    // The Diff panel holds the converted text; the review opens over it.
+    a.free(app.diff);
+    app.diff = try app.git.rawFileDiff("notes.txt", false, 3, .read);
+    try std.testing.expect(std.mem.indexOf(u8, app.diff, "-OLD LINE\n") != null);
+    try app.openDiffReview();
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "this file is shown through a textconv driver"));
+    {
+        const work = try app.git.readWorkingFile("notes.txt");
+        defer a.free(work);
+        try std.testing.expectEqualStrings("123\n456\n", work); // untouched
+    }
+    try app.handleKey(.{ .codepoint = vaxis.Key.escape });
+
+    // The staging view shows the real lines, and its discard restores them.
+    try staging_mod.openStaging(&app);
+    app.staging_cursor = staging_mod.stagingFirstLine(&app);
+    try staging_mod.discardStagingSelection(&app);
+    const restored = try app.git.readWorkingFile("notes.txt");
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("123\nold line\n", restored);
 }
 
 test "staging the last change falls back to the change above (e2e)" {

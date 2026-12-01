@@ -233,7 +233,7 @@ pub fn buildPatchBytes(app: *App) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(app.allocator);
     for (app.patch_paths.items, 0..) |path, idx| {
-        const diff = try app.git.diffForCommitFile(source, path, app.config.diff_context);
+        const diff = try app.git.diffForCommitFile(source, path, app.config.diff_context, .apply);
         defer app.allocator.free(diff);
         if (app.patch_line_sel.items[idx]) |sel| {
             var parsed = diff_mod.parse(app.allocator, diff) catch {
@@ -300,7 +300,7 @@ pub fn openPatchLineView(app: *App) !void {
 pub fn doOpenPatchLineView(app: *App) !void {
     const commit = app.selectedCommit() orelse return app.enterMain();
     const file = app.selectedCommitFile() orelse return app.enterMain();
-    const diff = app.git.diffForCommitFile(commit.hash, file.path, app.config.diff_context) catch {
+    const diff = app.git.diffForCommitFile(commit.hash, file.path, app.config.diff_context, .apply) catch {
         try app.setMessage("could not load the file's diff", .{});
         return;
     };

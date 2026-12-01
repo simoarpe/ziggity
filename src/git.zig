@@ -409,16 +409,51 @@ pub const Git = struct {
         return result.stdout;
     }
 
+    /// What a file's diff is fetched for. `git diff` and `git show` run a file's
+    /// textconv driver by default (a document converter, a pretty-printer, a
+    /// decrypting driver): good for reading, but the result cannot be applied,
+    /// since the patch would hold the converted text rather than the file's own
+    /// lines (`git apply` then fails with "patch does not apply").
+    pub const DiffUse = enum {
+        /// Parsed into hunks and applied back (staging, custom patches): the
+        /// file's real content, textconv off. A binary file then shows as binary,
+        /// with no hunks to pick, which is the truth for line staging.
+        apply,
+        /// Only read (the review's whole-file view): as git shows it, textconv on.
+        read,
+
+        fn textconvFlag(self: DiffUse) []const u8 {
+            return switch (self) {
+                .apply => "--no-textconv",
+                .read => "--textconv",
+            };
+        }
+    };
+
     /// The plain unified diff for one file's unstaged (working tree vs index)
-    /// or staged (index vs HEAD) changes, with no decoration — suitable for
-    /// hunk parsing and re-application.
-    pub fn rawFileDiff(self: *Git, path: []const u8, staged: bool, diff_context: u32) ![]u8 {
+    /// or staged (index vs HEAD) changes, with no decoration. With `.apply` it is
+    /// suitable for hunk parsing and re-application (see `DiffUse`).
+    pub fn rawFileDiff(self: *Git, path: []const u8, staged: bool, diff_context: u32, use: DiffUse) ![]u8 {
         const context_arg = try std.fmt.allocPrint(self.allocator, "--unified={d}", .{diff_context});
         defer self.allocator.free(context_arg);
         if (staged) {
-            return self.output(&.{ literal_pathspecs, "diff", "--staged", "--no-ext-diff", "--no-color", context_arg, "--", path });
+            return self.output(&.{ literal_pathspecs, "diff", "--staged", "--no-ext-diff", use.textconvFlag(), "--no-color", context_arg, "--", path });
         }
-        return self.output(&.{ literal_pathspecs, "diff", "--no-ext-diff", "--no-color", context_arg, "--", path });
+        return self.output(&.{ literal_pathspecs, "diff", "--no-ext-diff", use.textconvFlag(), "--no-color", context_arg, "--", path });
+    }
+
+    /// Whether a textconv driver changes how this file's diff reads, i.e. the
+    /// diff shown for reading is not the one that can be applied. A view that
+    /// shows the reading diff must not turn its hunks back into patches then:
+    /// such a patch either fails to apply or, when its new lines happen to
+    /// survive the conversion, applies and writes the converted old lines into
+    /// the file.
+    pub fn diffIsConverted(self: *Git, path: []const u8, staged: bool, diff_context: u32) !bool {
+        const applyable = try self.rawFileDiff(path, staged, diff_context, .apply);
+        defer self.allocator.free(applyable);
+        const shown = try self.rawFileDiff(path, staged, diff_context, .read);
+        defer self.allocator.free(shown);
+        return !std.mem.eql(u8, applyable, shown);
     }
 
     /// An untracked file's whole content as a diff against nothing (`git diff
@@ -1506,11 +1541,12 @@ pub const Git = struct {
 
     /// The diff a single commit introduced for one path. `-m --first-parent` gives
     /// a merge's first-parent diff (what it brought into the mainline) instead of
-    /// the empty combined diff; a no-op for regular and root commits.
-    pub fn diffForCommitFile(self: *Git, hash: []const u8, path: []const u8, diff_context: u32) ![]u8 {
+    /// the empty combined diff; a no-op for regular and root commits. `.apply`
+    /// gives the diff a custom patch is built from (see `DiffUse`).
+    pub fn diffForCommitFile(self: *Git, hash: []const u8, path: []const u8, diff_context: u32, use: DiffUse) ![]u8 {
         const context_arg = try std.fmt.allocPrint(self.allocator, "--unified={d}", .{diff_context});
         defer self.allocator.free(context_arg);
-        var result = try self.exec(&.{ literal_pathspecs, "show", "-m", "--first-parent", hash, "--no-ext-diff", "--no-color", context_arg, "--format=", "--", path });
+        var result = try self.exec(&.{ literal_pathspecs, "show", "-m", "--first-parent", hash, "--no-ext-diff", use.textconvFlag(), "--no-color", context_arg, "--format=", "--", path });
         errdefer result.deinit(self.allocator);
         if (!result.ok()) return GitError.CommandFailed;
         self.allocator.free(result.stderr);
@@ -3348,7 +3384,7 @@ test "loadCommitFiles and diffForCommitFile show a merge's first-parent files" {
     try std.testing.expect(found_a);
 
     // And that file's diff for the merge is non-empty (was empty via combined diff).
-    const diff = try git.diffForCommitFile(merge, "a.txt", 3);
+    const diff = try git.diffForCommitFile(merge, "a.txt", 3, .apply);
     defer a.free(diff);
     try std.testing.expect(std.mem.indexOf(u8, diff, "a.txt") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff, "+a") != null);

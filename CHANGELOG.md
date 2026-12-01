@@ -40,6 +40,20 @@ Releases before 0.55.0 are listed on the
 - A failed PR description generation now shows the reason in the preview (the
   first line of the AI command's error output), as commit message generation
   already did.
+- Line staging and custom patches now work for files that use a textconv diff
+  driver (a `diff=<driver>` attribute with `diff.<driver>.textconv` set, as for
+  a document converter or a pretty-printer). The staging view and the patch
+  builder showed the driver's converted text, so staging a line or applying the
+  patch failed with "patch does not apply". They now show the file's own lines.
+  A binary file with such a driver shows as binary there, since it cannot be
+  staged line by line. The Diff panel and the review's whole-file view still
+  show the converted text for reading.
+- Discarding a hunk in the side-by-side review of a file shown through a
+  textconv driver could write the driver's converted text into the file
+  instead of the original lines. The review opened from the Diff panel shows
+  the converted text, so `d` there is now refused for such files with a note
+  to discard from the staging view (which shows the real lines) or the Files
+  panel.
 
 ### Security
 - A repository can no longer configure the ziggity of whoever opens it. The per

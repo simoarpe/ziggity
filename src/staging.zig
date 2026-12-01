@@ -51,7 +51,7 @@ fn sideDiff(app: *App, staged: bool) ![]u8 {
         if (staged) return app.allocator.alloc(u8, 0);
         return app.git.untrackedFileDiff(app.staging_path, app.config.diff_context);
     }
-    return app.git.rawFileDiff(app.staging_path, staged, app.config.diff_context);
+    return app.git.rawFileDiff(app.staging_path, staged, app.config.diff_context, .apply);
 }
 
 /// An untracked file stops being one once something puts it in the index (a
