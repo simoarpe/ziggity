@@ -314,6 +314,7 @@ pub const Git = struct {
             if (std.mem.eql(u8, args[0], "branch") and long_flag) return true;
             if (std.mem.eql(u8, args[0], "tag") and long_flag) return true;
             if (std.mem.eql(u8, args[0], "stash") and std.mem.eql(u8, second, "list")) return true;
+            if (std.mem.eql(u8, args[0], "worktree") and std.mem.eql(u8, second, "list")) return true;
         }
         return false;
     }
@@ -951,8 +952,38 @@ pub const Git = struct {
         return parseWorktrees(self.allocator, result.stdout, self.root);
     }
 
-    pub fn removeWorktree(self: *Git, path: []const u8) !ExecResult {
+    /// Remove the worktree at `path`. Without `force` git refuses one that has
+    /// modified or untracked files, or submodules (see
+    /// `worktreeRemovalNeedsForce`); with it, those are deleted too.
+    pub fn removeWorktree(self: *Git, path: []const u8, force: bool) !ExecResult {
+        if (force) return self.exec(&.{ "worktree", "remove", "--force", "--", path });
         return self.exec(&.{ "worktree", "remove", "--", path });
+    }
+
+    /// Detach HEAD in the worktree at `path`. This frees the branch it had
+    /// checked out, so the branch can be deleted, and leaves its files as they
+    /// are.
+    pub fn detachWorktree(self: *Git, path: []const u8) !ExecResult {
+        return self.exec(&.{ "-C", path, "checkout", "--detach" });
+    }
+
+    /// How to free a branch that another worktree has checked out.
+    pub const WorktreeRelease = enum { remove, force_remove, detach };
+
+    pub fn releaseWorktree(self: *Git, path: []const u8, how: WorktreeRelease) !ExecResult {
+        return switch (how) {
+            .remove => self.removeWorktree(path, false),
+            .force_remove => self.removeWorktree(path, true),
+            .detach => self.detachWorktree(path),
+        };
+    }
+
+    /// Whether a failed `git worktree remove` is one that `--force` gets past: a
+    /// worktree with modified or untracked files, or with submodules. (A locked
+    /// worktree is not: git wants it unlocked, and says so.)
+    pub fn worktreeRemovalNeedsForce(raw: []const u8) bool {
+        return std.mem.indexOf(u8, raw, "--force") != null or
+            std.mem.indexOf(u8, raw, "working trees containing submodules cannot be moved or removed") != null;
     }
 
     /// Create a worktree at `path`. With an empty `base`, git makes a new branch
@@ -1773,18 +1804,80 @@ pub const Git = struct {
         return self.exec(&.{ "checkout", "-b", name });
     }
 
-    pub fn deleteBranch(self: *Git, name: []const u8, force: bool) !ExecResult {
-        const flag = if (force) "-D" else "-d";
-        return self.exec(&.{ "branch", flag, "--", name });
+    /// Delete a local branch. Always `-D`: git's own `-d` check only looks at
+    /// the branch's upstream (or HEAD when it has none), so it refuses branches
+    /// that `branchIsMerged` knows are safe. The caller runs that check and asks
+    /// before deleting a branch that fails it.
+    pub fn deleteBranch(self: *Git, name: []const u8) !ExecResult {
+        return self.exec(&.{ "branch", "-D", "--", name });
     }
 
-    /// Delete several local branches in one `git branch -d/-D -- <names...>`.
-    pub fn deleteBranches(self: *Git, names: []const []const u8, force: bool) !ExecResult {
+    /// Delete several local branches in one `git branch -D -- <names...>` (see
+    /// `deleteBranch` for why it is always `-D`).
+    pub fn deleteBranches(self: *Git, names: []const []const u8) !ExecResult {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
-        try args.appendSlice(self.allocator, &.{ "branch", if (force) "-D" else "-d", "--" });
+        try args.appendSlice(self.allocator, &.{ "branch", "-D", "--" });
         try args.appendSlice(self.allocator, names);
         return self.exec(args.items);
+    }
+
+    /// The refs a branch is compared against, besides HEAD and its own
+    /// upstream, to tell whether deleting it loses work: for each of `main` and
+    /// `master`, the ref it tracks when that exists, else `origin/<name>`, else
+    /// the local branch. A name with none of the three is left out. Owned by the
+    /// caller (see `freeRefList`).
+    pub fn mainBranchRefs(self: *Git) ![][]u8 {
+        var res = try self.exec(&.{
+            "for-each-ref",             "--format=%(refname)%00%(upstream)%00%(upstream:track)",
+            "refs/heads/main",          "refs/heads/master",
+            "refs/remotes/origin/main", "refs/remotes/origin/master",
+        });
+        defer res.deinit(self.allocator);
+        if (!res.ok()) return self.allocator.alloc([]u8, 0);
+        return parseMainBranchRefs(self.allocator, res.stdout);
+    }
+
+    /// Whether every commit of local branch `name` is also on HEAD, on its
+    /// upstream, or on one of `mains` (see `mainBranchRefs`), so that deleting
+    /// the branch loses no work. Pass `has_upstream` only when the tracking ref
+    /// still exists. A check that cannot run answers false: the caller then
+    /// asks before deleting, which is the safe side to err on.
+    pub fn branchIsMerged(self: *Git, name: []const u8, has_upstream: bool, mains: []const []const u8) !bool {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |o| self.allocator.free(o);
+            owned.deinit(self.allocator);
+        }
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(self.allocator);
+        try args.appendSlice(self.allocator, &.{ "rev-list", "--max-count=1" });
+        {
+            const tip = try std.fmt.allocPrint(self.allocator, "refs/heads/{s}", .{name});
+            errdefer self.allocator.free(tip);
+            try owned.append(self.allocator, tip);
+            try args.append(self.allocator, tip);
+        }
+        try args.append(self.allocator, "^HEAD");
+        if (has_upstream) {
+            // `@{upstream}` takes the short branch name, not the full ref.
+            const up = try std.fmt.allocPrint(self.allocator, "^{s}@{{upstream}}", .{name});
+            errdefer self.allocator.free(up);
+            try owned.append(self.allocator, up);
+            try args.append(self.allocator, up);
+        }
+        for (mains) |m| {
+            const not = try std.fmt.allocPrint(self.allocator, "^{s}", .{m});
+            errdefer self.allocator.free(not);
+            try owned.append(self.allocator, not);
+            try args.append(self.allocator, not);
+        }
+        try args.append(self.allocator, "--");
+        var res = try self.exec(args.items);
+        defer res.deinit(self.allocator);
+        if (!res.ok()) return false;
+        // Any commit listed is one that only this branch reaches.
+        return std.mem.trim(u8, res.stdout, " \t\r\n").len == 0;
     }
 
     pub fn renameBranch(self: *Git, old_name: []const u8, new_name: []const u8) !ExecResult {
@@ -2507,6 +2600,51 @@ pub fn parseStatus(allocator: std.mem.Allocator, bytes: []const u8) ![]model.Fil
     return result;
 }
 
+/// Pick the main-branch refs out of `for-each-ref` output (see
+/// `Git.mainBranchRefs`): one `refname\x00upstream\x00track` line per ref that
+/// exists among `main`, `master` and their `origin/` counterparts.
+pub fn parseMainBranchRefs(allocator: std.mem.Allocator, bytes: []const u8) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |r| allocator.free(r);
+        out.deinit(allocator);
+    }
+    for ([_][]const u8{ "main", "master" }) |name| {
+        var local_buf: [32]u8 = undefined;
+        var remote_buf: [40]u8 = undefined;
+        const local = std.fmt.bufPrint(&local_buf, "refs/heads/{s}", .{name}) catch unreachable;
+        const remote = std.fmt.bufPrint(&remote_buf, "refs/remotes/origin/{s}", .{name}) catch unreachable;
+        var tracked: []const u8 = "";
+        var has_local = false;
+        var has_remote = false;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            var fields = std.mem.splitScalar(u8, line, 0);
+            const refname = fields.next() orelse continue;
+            const upstream = fields.next() orelse "";
+            const track = fields.next() orelse "";
+            // The patterns also match refs below a name (`main/x`), so compare
+            // whole names.
+            if (std.mem.eql(u8, refname, local)) {
+                has_local = true;
+                if (upstream.len > 0 and !std.mem.eql(u8, track, "[gone]")) tracked = upstream;
+            } else if (std.mem.eql(u8, refname, remote)) {
+                has_remote = true;
+            }
+        }
+        const pick: []const u8 = if (tracked.len > 0) tracked else if (has_remote) remote else if (has_local) local else continue;
+        const copy = try allocator.dupe(u8, pick);
+        errdefer allocator.free(copy);
+        try out.append(allocator, copy);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn freeRefList(allocator: std.mem.Allocator, refs: [][]u8) void {
+    for (refs) |r| allocator.free(r);
+    allocator.free(refs);
+}
+
 pub fn parseBranches(allocator: std.mem.Allocator, bytes: []const u8) ![]model.Branch {
     var branches: std.ArrayList(model.Branch) = .empty;
     errdefer {
@@ -2540,6 +2678,50 @@ pub fn parseBranches(allocator: std.mem.Allocator, bytes: []const u8) ![]model.B
     }
 
     return branches.toOwnedSlice(allocator);
+}
+
+test "parseMainBranchRefs prefers what main tracks, then origin, then the local branch" {
+    const a = std.testing.allocator;
+    const Case = struct { input: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        // main tracks a remote branch: compare against that.
+        .{ .input = "refs/heads/main\x00refs/remotes/upstream/trunk\x00\nrefs/remotes/origin/main\x00\x00\n", .want = &.{"refs/remotes/upstream/trunk"} },
+        // Its tracking ref is gone: fall back to origin/main.
+        .{ .input = "refs/heads/main\x00refs/remotes/origin/main\x00[gone]\nrefs/remotes/origin/main\x00\x00\n", .want = &.{"refs/remotes/origin/main"} },
+        // No local main at all, but the remote has one.
+        .{ .input = "refs/remotes/origin/master\x00\x00\n", .want = &.{"refs/remotes/origin/master"} },
+        // A local main with no remote counterpart.
+        .{ .input = "refs/heads/main\x00\x00\n", .want = &.{"refs/heads/main"} },
+        // Both names exist: both count, main first.
+        .{ .input = "refs/heads/main\x00refs/remotes/origin/main\x00[ahead 1]\nrefs/heads/master\x00\x00\n", .want = &.{ "refs/remotes/origin/main", "refs/heads/master" } },
+        // A branch below the name (`main/x`) is not the main branch.
+        .{ .input = "refs/heads/main/x\x00\x00\n", .want = &.{} },
+        .{ .input = "", .want = &.{} },
+    };
+    for (cases) |case| {
+        const refs = try parseMainBranchRefs(a, case.input);
+        defer freeRefList(a, refs);
+        try std.testing.expectEqual(case.want.len, refs.len);
+        for (case.want, refs) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "parseMainBranchRefs frees what it built when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const refs = try parseMainBranchRefs(allocator, "refs/heads/main\x00\x00\nrefs/heads/master\x00\x00\n");
+            freeRefList(allocator, refs);
+        }
+    }.run, .{});
+}
+
+test "worktreeRemovalNeedsForce tells a dirty worktree from other refusals" {
+    try std.testing.expect(Git.worktreeRemovalNeedsForce("fatal: '../wt' contains modified or untracked files, use --force to delete it\n"));
+    try std.testing.expect(Git.worktreeRemovalNeedsForce("fatal: working trees containing submodules cannot be moved or removed\n"));
+    // A locked worktree wants unlocking; one --force does not get past it.
+    try std.testing.expect(!Git.worktreeRemovalNeedsForce("fatal: cannot remove a locked working tree, lock reason: x\nuse 'remove -f -f' to override or unlock first\n"));
+    try std.testing.expect(!Git.worktreeRemovalNeedsForce("fatal: '../nope' is not a working tree\n"));
+    try std.testing.expect(!Git.worktreeRemovalNeedsForce(""));
 }
 
 test "parseBranches reads ahead/behind from upstream:track" {
@@ -3109,7 +3291,10 @@ test "command log filters read-only invocations" {
     try std.testing.expect(Git.isReadOnly(&.{ "stash", "list" }));
     // Mutations are logged.
     try std.testing.expect(!Git.isReadOnly(&.{ "commit", "-m", "x" }));
-    try std.testing.expect(!Git.isReadOnly(&.{ "branch", "-d", "--", "feat" }));
+    try std.testing.expect(!Git.isReadOnly(&.{ "branch", "-D", "--", "feat" }));
+    // Listing worktrees only reads; removing one does not.
+    try std.testing.expect(Git.isReadOnly(&.{ "worktree", "list", "--porcelain" }));
+    try std.testing.expect(!Git.isReadOnly(&.{ "worktree", "remove", "--", "../wt" }));
     try std.testing.expect(!Git.isReadOnly(&.{ "tag", "--", "v1" }));
     // The literal-pathspecs global option is skipped when classifying, so a
     // preview diff stays out of the log and a mutation is still recorded.

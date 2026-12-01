@@ -334,6 +334,24 @@ pub const Confirmation = enum {
     /// throw away. Opt-in (`skip_confirm.reset_hard = false`); the target ref is
     /// captured in `confirm_target`.
     reset_hard,
+    /// `d` on a local branch (or a range of them) whose commits are all found
+    /// elsewhere too (on HEAD, its upstream, or a main branch), so no work is
+    /// lost with it. It still asks, because the branch itself goes. The
+    /// branches are captured in `confirm_target`. Skipped via
+    /// `skip_confirm.delete_fully_merged_branch`, and also by
+    /// `skip_confirm.delete_branch`, which covers every branch delete.
+    delete_fully_merged_branch,
+    /// The same `d` when a branch has commits found nowhere else, so deleting
+    /// it loses them. It is a prompt of its own, with its own wording, so it
+    /// stays in place when only the question for merged branches is turned
+    /// off. Skipped via `skip_confirm.delete_branch`.
+    delete_branch,
+    /// Offered when git refuses to remove a worktree that has modified or
+    /// untracked files, or submodules: confirming removes it with `--force`.
+    /// The worktree, and the branch to delete after it if there is one, are
+    /// captured in `confirm_target`. Skipped via
+    /// `skip_confirm.force_remove_worktree`.
+    force_remove_worktree,
 };
 
 /// What a pending confirmation acts on, for the prompts whose target must not
@@ -346,6 +364,22 @@ pub const ConfirmTarget = union(enum) {
     discard: Discard,
     drop_stash: struct { entries: []model.StashEntry, from_range: bool },
     reset_hard: struct { ref: []u8, label: []u8 },
+    delete_branches: DeleteBranches,
+    force_remove_worktree: struct { path: []u8, branch: ?[]u8 },
+
+    /// The local branches `d` acts on, captured when the key was pressed. It
+    /// outlives the steps in between (the worktree menu, the unmerged prompt),
+    /// so each of them acts on what the first one described.
+    pub const DeleteBranches = struct {
+        names: [][]u8,
+        /// The names came from a range selection, cleared once they are deleted.
+        from_range: bool = false,
+        /// Set when another worktree has the (single) branch checked out: that
+        /// worktree's path. Git deletes the branch only once it is let go of.
+        worktree: ?[]u8 = null,
+        /// How to make that worktree let go of the branch.
+        release: git_mod.Git.WorktreeRelease = .remove,
+    };
 
     pub const Discard = struct {
         /// The patch to reverse-apply (or forward-apply, see `forward`).
@@ -371,6 +405,15 @@ pub const ConfirmTarget = union(enum) {
             .reset_hard => |r| {
                 allocator.free(r.ref);
                 allocator.free(r.label);
+            },
+            .delete_branches => |d| {
+                for (d.names) |n| allocator.free(n);
+                allocator.free(d.names);
+                if (d.worktree) |w| allocator.free(w);
+            },
+            .force_remove_worktree => |w| {
+                allocator.free(w.path);
+                if (w.branch) |b| allocator.free(b);
             },
         }
         self.* = .none;
@@ -675,8 +718,8 @@ pub const CommitsTab = enum {
 pub const MenuAction = enum {
     discard_file_all,
     discard_file_unstaged,
-    delete_branch,
-    force_delete_branch,
+    remove_worktree_delete_branch,
+    detach_worktree_delete_branch,
     pull_merge,
     pull_rebase,
     pull_ff_only,
@@ -888,9 +931,12 @@ const discard_menu_all_only = [_]MenuItem{
     .{ .label = "Discard all changes", .action = .discard_file_all },
 };
 
-pub const branch_delete_menu = [_]MenuItem{
-    .{ .label = "Delete branch", .action = .delete_branch },
-    .{ .label = "Force delete branch", .action = .force_delete_branch },
+/// Offered by `d` on a local branch that another worktree has checked out. Git
+/// deletes such a branch only once that worktree lets go of it, so both items
+/// do that first and then delete the branch.
+pub const held_branch_menu = [_]MenuItem{
+    .{ .label = "Remove worktree and delete branch", .action = .remove_worktree_delete_branch },
+    .{ .label = "Detach worktree and delete branch", .action = .detach_worktree_delete_branch },
 };
 
 /// Shown by `p` when `pull_mode = menu`: pick how to integrate the fetched
@@ -1723,12 +1769,18 @@ pub const Mutation = union(enum) {
     /// Cherry-pick (no-commit) then commit the combined result with a new
     /// message, so a cherry-pick can be reworded.
     cherry_pick_message: struct { hashes: []const []const u8, message: []const u8, onto: ?[]const u8 },
-    delete_branch: struct { name: []const u8, force: bool },
+    delete_branch: []const u8,
+    /// Delete a branch that another worktree has checked out: make that
+    /// worktree let go of it (`release`), then delete the branch.
+    delete_held_branch: struct { name: []const u8, worktree: []const u8, release: git_mod.Git.WorktreeRelease },
     delete_remote_branch: struct { remote: []const u8, ref: []const u8 },
     create_tag: struct { name: []const u8, message: []const u8, force: bool, target: []const u8 },
     delete_tag: []const u8,
     delete_remote_tag: struct { remote: []const u8, name: []const u8, also_local: bool },
     remove_worktree: []const u8,
+    /// `remove_worktree` with `--force`, after the user agreed to lose the
+    /// worktree's modified or untracked files.
+    remove_worktree_force: []const u8,
     add_worktree: struct { path: []const u8, base: []const u8 },
     update_submodule: []const u8,
     add_submodule: struct { url: []const u8, path: []const u8 },
@@ -1804,7 +1856,15 @@ pub const Mutation = union(enum) {
             .cherry_pick_many => |x| wgit.cherryPickMany(x.onto, x.hashes),
             .cherry_pick_many_no_commit => |x| wgit.cherryPickManyNoCommit(x.onto, x.hashes),
             .cherry_pick_message => |x| wgit.cherryPickManyCommit(x.onto, x.hashes, x.message),
-            .delete_branch => |x| wgit.deleteBranch(x.name, x.force),
+            .delete_branch => |n| wgit.deleteBranch(n),
+            .delete_held_branch => |x| blk: {
+                // The branch goes only once its worktree has let go of it. If
+                // that step fails, report it and leave the branch alone.
+                var r = try wgit.releaseWorktree(x.worktree, x.release);
+                if (!r.ok()) break :blk r;
+                r.deinit(gpa);
+                break :blk try wgit.deleteBranch(x.name);
+            },
             .delete_remote_branch => |x| wgit.deleteRemoteBranch(x.remote, x.ref),
             .create_tag => |x| wgit.createTag(x.name, x.message, x.force, x.target),
             .delete_tag => |n| wgit.deleteTag(n),
@@ -1818,7 +1878,8 @@ pub const Mutation = union(enum) {
                 }
                 break :blk try wgit.deleteRemoteTag(x.remote, x.name);
             },
-            .remove_worktree => |p| wgit.removeWorktree(p),
+            .remove_worktree => |p| wgit.removeWorktree(p, false),
+            .remove_worktree_force => |p| wgit.removeWorktree(p, true),
             .add_worktree => |x| wgit.addWorktree(x.path, x.base),
             .update_submodule => |p| wgit.updateSubmodule(p),
             .add_submodule => |x| wgit.addSubmodule(x.url, x.path),
@@ -1896,12 +1957,18 @@ pub const Mutation = union(enum) {
             .cherry_pick_many => |x| .{ .cherry_pick_many = .{ .hashes = try dupeStrList(gpa, x.hashes), .onto = try dupeOptStr(gpa, x.onto) } },
             .cherry_pick_many_no_commit => |x| .{ .cherry_pick_many_no_commit = .{ .hashes = try dupeStrList(gpa, x.hashes), .onto = try dupeOptStr(gpa, x.onto) } },
             .cherry_pick_message => |x| .{ .cherry_pick_message = .{ .hashes = try dupeStrList(gpa, x.hashes), .message = try gpa.dupe(u8, x.message), .onto = try dupeOptStr(gpa, x.onto) } },
-            .delete_branch => |x| .{ .delete_branch = .{ .name = try gpa.dupe(u8, x.name), .force = x.force } },
+            .delete_branch => |n| .{ .delete_branch = try gpa.dupe(u8, n) },
+            .delete_held_branch => |x| blk: {
+                const name = try gpa.dupe(u8, x.name);
+                errdefer gpa.free(name);
+                break :blk .{ .delete_held_branch = .{ .name = name, .worktree = try gpa.dupe(u8, x.worktree), .release = x.release } };
+            },
             .delete_remote_branch => |x| .{ .delete_remote_branch = .{ .remote = try gpa.dupe(u8, x.remote), .ref = try gpa.dupe(u8, x.ref) } },
             .create_tag => |x| .{ .create_tag = .{ .name = try gpa.dupe(u8, x.name), .message = try gpa.dupe(u8, x.message), .force = x.force, .target = try gpa.dupe(u8, x.target) } },
             .delete_tag => |n| .{ .delete_tag = try gpa.dupe(u8, n) },
             .delete_remote_tag => |x| .{ .delete_remote_tag = .{ .remote = try gpa.dupe(u8, x.remote), .name = try gpa.dupe(u8, x.name), .also_local = x.also_local } },
             .remove_worktree => |p| .{ .remove_worktree = try gpa.dupe(u8, p) },
+            .remove_worktree_force => |p| .{ .remove_worktree_force = try gpa.dupe(u8, p) },
             .add_worktree => |x| .{ .add_worktree = .{ .path = try gpa.dupe(u8, x.path), .base = try gpa.dupe(u8, x.base) } },
             .update_submodule => |p| .{ .update_submodule = try gpa.dupe(u8, p) },
             .add_submodule => |x| .{ .add_submodule = .{ .url = try gpa.dupe(u8, x.url), .path = try gpa.dupe(u8, x.path) } },
@@ -1948,7 +2015,7 @@ pub const Mutation = union(enum) {
 
     pub fn deinit(self: Mutation, gpa: std.mem.Allocator) void {
         switch (self) {
-            .checkout, .checkout_track, .revert, .create_fixup, .delete_tag, .remove_worktree, .update_submodule, .remove_submodule, .merge, .rebase, .autosquash, .drop_merge, .amend_message => |s| gpa.free(s),
+            .checkout, .checkout_track, .revert, .create_fixup, .delete_branch, .delete_tag, .remove_worktree, .remove_worktree_force, .update_submodule, .remove_submodule, .merge, .rebase, .autosquash, .drop_merge, .amend_message => |s| gpa.free(s),
             .commit => |x| gpa.free(x.message),
             .amend_marker => |x| {
                 gpa.free(x.subject);
@@ -2007,7 +2074,10 @@ pub const Mutation = union(enum) {
                 gpa.free(x.message);
                 if (x.onto) |o| gpa.free(o);
             },
-            .delete_branch => |x| gpa.free(x.name),
+            .delete_held_branch => |x| {
+                gpa.free(x.name);
+                gpa.free(x.worktree);
+            },
             .delete_remote_branch => |x| {
                 gpa.free(x.remote);
                 gpa.free(x.ref);
@@ -7870,6 +7940,15 @@ pub const App = struct {
         return self.data.submodules[@min(self.submodule_index, self.data.submodules.len - 1)];
     }
 
+    /// Whether another worktree has local branch `name` checked out, as far as
+    /// the loaded worktree list knows. Drives the marker in the branch list.
+    pub fn branchHeldElsewhere(self: *const App, name: []const u8) bool {
+        for (self.data.worktrees) |wt| {
+            if (!wt.is_current and std.mem.eql(u8, wt.branch, name)) return true;
+        }
+        return false;
+    }
+
     /// `d` on the Worktrees tab removes the selected (non-current) worktree.
     pub fn removeSelectedWorktree(self: *App) !void {
         const wt = self.selectedWorktree() orelse {
@@ -8926,7 +9005,35 @@ pub const App = struct {
                 .reset_hard => |r| std.fmt.bufPrint(buf, "Hard reset to {s}? Your uncommitted changes, staged and unstaged, are discarded and cannot be recovered.", .{r.label}) catch "Hard reset? Your uncommitted changes are discarded and cannot be recovered.",
                 else => "Hard reset? Your uncommitted changes are discarded and cannot be recovered.",
             },
+            .delete_fully_merged_branch, .delete_branch => |kind| switch (self.confirm_target) {
+                .delete_branches => |d| branchDeleteText(buf, d, kind == .delete_branch),
+                else => if (kind == .delete_branch) "This branch is not fully merged. Delete it anyway?" else "Delete this branch?",
+            },
+            .force_remove_worktree => switch (self.confirm_target) {
+                .force_remove_worktree => |w| std.fmt.bufPrint(buf, "{s} has modified or untracked files, or submodules. Remove it anyway? They are deleted with it.", .{w.path}) catch "This worktree has modified or untracked files, or submodules. Remove it anyway?",
+                else => "This worktree has modified or untracked files, or submodules. Remove it anyway?",
+            },
         };
+    }
+
+    /// The body of the branch delete prompt: what goes, whether commits go with
+    /// it (`unmerged`), and what happens first to a worktree holding the branch.
+    fn branchDeleteText(buf: []u8, d: ConfirmTarget.DeleteBranches, unmerged: bool) []const u8 {
+        if (d.names.len != 1) {
+            if (unmerged)
+                return std.fmt.bufPrint(buf, "Some of the {d} selected branches are not fully merged. Delete them anyway?", .{d.names.len}) catch "Some of the selected branches are not fully merged. Delete them anyway?";
+            return std.fmt.bufPrint(buf, "Delete {d} branches?", .{d.names.len}) catch "Delete the selected branches?";
+        }
+        const name = d.names[0];
+        if (d.worktree) |path| {
+            const verb: []const u8 = if (d.release == .detach) "Detach" else "Remove";
+            if (unmerged)
+                return std.fmt.bufPrint(buf, "{s} is not fully merged. {s} worktree {s} and delete it anyway?", .{ name, verb, path }) catch "This branch is not fully merged. Free it from its worktree and delete it anyway?";
+            return std.fmt.bufPrint(buf, "{s} worktree {s} and delete branch {s}?", .{ verb, path, name }) catch "Free this branch from its worktree and delete it?";
+        }
+        if (unmerged)
+            return std.fmt.bufPrint(buf, "{s} is not fully merged. Delete it anyway?", .{name}) catch "This branch is not fully merged. Delete it anyway?";
+        return std.fmt.bufPrint(buf, "Delete branch {s}?", .{name}) catch "Delete this branch?";
     }
 
     fn setFocus(self: *App, focus: model.Focus) !void {
@@ -12153,6 +12260,7 @@ pub const App = struct {
         });
         if (self.isDialogCloseKey(key)) {
             self.closeMenu();
+            self.confirm_target.deinit(self.allocator); // nothing will act on it
             try self.setMessage("cancelled", .{});
             return;
         }
@@ -12263,37 +12371,8 @@ pub const App = struct {
                 };
                 return self.runMutationFiles(try self.git.discardUnstaged(file), "discarded unstaged changes in {s}", .{file.path});
             },
-            .delete_branch, .force_delete_branch => {
-                const force = action == .force_delete_branch;
-                if (self.rangeActive() and self.focus == .branches and self.branches_tab == .local and !self.branchFilesActive() and !self.branch_commits_active) {
-                    const bnd = self.rangeBounds().?;
-                    var names: std.ArrayList([]const u8) = .empty;
-                    defer names.deinit(self.allocator);
-                    // Range bounds are visible ordinals; map each to its raw
-                    // branch (the filter may hide some).
-                    var ord = bnd.lo;
-                    while (ord <= bnd.hi) : (ord += 1) {
-                        const raw = self.rawBranchIndex(ord) orelse continue;
-                        // The checked-out branch can't be deleted; skip it so the
-                        // rest of the selection still goes through.
-                        if (self.data.branches[raw].current) continue;
-                        try names.append(self.allocator, self.data.branches[raw].name);
-                    }
-                    if (names.items.len == 0) {
-                        try self.setMessage("no deletable branch in selection", .{});
-                        return;
-                    }
-                    const n = names.items.len;
-                    const res = try self.git.deleteBranches(names.items, force);
-                    self.clearRange();
-                    return self.runMutationScoped(res, Refresh.branches, "deleted {d} branch(es)", .{n});
-                }
-                const branch = self.selectedBranch() orelse {
-                    try self.setMessage("no branch selected", .{});
-                    return;
-                };
-                return self.requestMutation(.{ .delete_branch = .{ .name = branch.name, .force = force } }, .{ .gerund = "deleting", .command = "git branch -d", .refresh = Refresh.branches }, "deleted {s}", .{branch.name});
-            },
+            .remove_worktree_delete_branch => return branches_mod.deleteHeldBranch(self, .remove),
+            .detach_worktree_delete_branch => return branches_mod.deleteHeldBranch(self, .detach),
             .reset_soft, .reset_mixed, .reset_hard => {
                 const mode: git_mod.Git.ResetMode = switch (action) {
                     .reset_soft => .soft,
@@ -13016,6 +13095,19 @@ pub const App = struct {
                 };
                 return self.runMutationScoped(try self.git.resetTo(r.ref, .hard), Refresh.checkout, "reset to {s}", .{r.label});
             },
+            .delete_fully_merged_branch, .delete_branch => return branches_mod.deleteCapturedBranches(self),
+            .force_remove_worktree => {
+                var target = self.takeConfirmTarget();
+                defer target.deinit(self.allocator);
+                const w = switch (target) {
+                    .force_remove_worktree => |w| w,
+                    else => return,
+                };
+                if (w.branch) |name| return branches_mod.requestHeldBranchDelete(self, name, w.path, .force_remove);
+                var cmd_buf: [1100]u8 = undefined;
+                const cmd = std.fmt.bufPrint(&cmd_buf, "git worktree remove --force -- {s}", .{w.path}) catch "git worktree remove --force";
+                return self.requestMutation(.{ .remove_worktree_force = w.path }, .{ .gerund = "removing worktree", .command = cmd, .refresh = Refresh.worktrees }, "removed worktree {s}", .{w.path});
+            },
         }
     }
 
@@ -13036,7 +13128,7 @@ pub const App = struct {
     }
 
     /// Hand the captured target to the caller, who frees it.
-    fn takeConfirmTarget(self: *App) ConfirmTarget {
+    pub fn takeConfirmTarget(self: *App) ConfirmTarget {
         const target = self.confirm_target;
         self.confirm_target = .none;
         return target;
@@ -13047,6 +13139,10 @@ pub const App = struct {
     /// direct comptime `@field`.
     pub fn shouldSkipConfirm(self: *const App, kind: Confirmation) bool {
         return switch (kind) {
+            // `delete_branch` is the flag for every local branch delete, so it
+            // covers the fully merged ones as well. Those also have a flag of
+            // their own, for turning off just the question that guards no work.
+            .delete_fully_merged_branch => self.config.skip_confirm.delete_fully_merged_branch or self.config.skip_confirm.delete_branch,
             inline else => |k| @field(self.config.skip_confirm, @tagName(k)),
         };
     }
@@ -14108,6 +14204,10 @@ pub const App = struct {
                     .clear_patch => patch_mod.clearPatch(self),
                     .clear_copied => self.clearCopiedCommits(),
                 }
+                switch (std.meta.activeTag(job)) {
+                    .delete_branch, .delete_held_branch => self.recordDeletedBranches(mutable.stdout),
+                    else => {},
+                }
                 const line = if (self.mutation_echo) firstLine(mutable.stdout) else "";
                 if (stashNoChangesMessage(job, mutable.stdout)) |msg| {
                     self.dismissOpFrame();
@@ -14159,6 +14259,8 @@ pub const App = struct {
                 } else if (job.isStashCreate() and self.stashHitIntentToAdd(raw)) {
                     self.select_commit_pending = null;
                     try self.explainIntentToAddStash();
+                } else if (try self.offerForcedWorktreeRemoval(job, raw)) {
+                    self.select_commit_pending = null;
                 } else {
                     // On a leftover lock, offer to delete it and re-queue this same
                     // mutation (its meta fields are still set). Dupe only then.
@@ -14194,6 +14296,40 @@ pub const App = struct {
             staging_mod.loadStaging(self, true) catch {};
             if (self.staging_diff.len == 0) try staging_mod.closeStaging(self);
         }
+    }
+
+    /// Keep what git printed for each deleted branch ("Deleted branch x (was
+    /// abc1234).") in the command log. The old tip is what brings a branch
+    /// back, and the branch's own reflog is gone with it.
+    pub fn recordDeletedBranches(self: *App, stdout: []const u8) void {
+        var lines = std.mem.splitScalar(u8, stdout, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var buf: [600]u8 = undefined;
+            self.git.recordRaw(std.fmt.bufPrint(&buf, "# {s}", .{line}) catch continue);
+        }
+    }
+
+    /// A worktree removal that git refused because the worktree has modified or
+    /// untracked files, or submodules: ask whether to remove it with `--force`
+    /// instead of ending on git's error. Covers a removal from the Worktrees
+    /// tab and one made on the way to deleting the branch it holds. Returns
+    /// whether the prompt took over the failure.
+    fn offerForcedWorktreeRemoval(self: *App, job: Mutation, raw: []const u8) !bool {
+        if (!git_mod.Git.worktreeRemovalNeedsForce(raw)) return false;
+        const path: []const u8, const branch: ?[]const u8 = switch (job) {
+            .remove_worktree => |p| .{ p, null },
+            .delete_held_branch => |x| if (x.release == .remove) .{ x.worktree, x.name } else return false,
+            else => return false,
+        };
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        const branch_copy: ?[]u8 = if (branch) |b| try self.allocator.dupe(u8, b) else null;
+        self.setConfirmTarget(.{ .force_remove_worktree = .{ .path = path_copy, .branch = branch_copy } });
+        self.dismissOpFrame();
+        try self.requestConfirmation(.force_remove_worktree, "worktree has changes: remove it anyway?", .{});
+        return true;
     }
 
     fn runCustomCommand(self: *App, command: []const u8) !void {
@@ -18876,7 +19012,7 @@ test "q closes non-text dialogs but is a typed character in text prompts" {
 
     // Menu closes on q.
     app.mode = .menu;
-    app.active_menu = .{ .title = "x", .items = &branch_delete_menu, .index = 0 };
+    app.active_menu = .{ .title = "x", .items = &held_branch_menu, .index = 0 };
     try app.handleKey(.{ .codepoint = 'q' });
     try std.testing.expectEqual(Mode.normal, app.mode);
 
@@ -20114,6 +20250,9 @@ fn dupeMultiListMutations(allocator: std.mem.Allocator) !void {
     const drop: Mutation = .{ .stash_drop = &.{ .{ .index = 0, .hash = "aaa" }, .{ .index = 1, .hash = "bbb" } } };
     const drop_copy = try drop.dupe(allocator);
     drop_copy.deinit(allocator);
+    const held: Mutation = .{ .delete_held_branch = .{ .name = "feature", .worktree = "/tmp/wt", .release = .detach } };
+    const held_copy = try held.dupe(allocator);
+    held_copy.deinit(allocator);
 }
 
 test "stash create completion reports no-op stash output plainly" {
@@ -22750,7 +22889,7 @@ test "rebase todo ordering for contiguous commit ranges" {
     }
 }
 
-test "branch delete menu refuses the current branch and non-local tabs" {
+test "branch delete refuses the current branch and non-local tabs" {
     const allocator = std.testing.allocator;
     var no_files = [_]model.FileStatus{};
     var app = try testApp(allocator, &no_files);
@@ -22762,23 +22901,494 @@ test "branch delete menu refuses the current branch and non-local tabs" {
     };
     app.data.branches = &branches;
 
-    // The checked-out branch cannot be deleted.
+    // The checked-out branch cannot be deleted. (Both refusals come before
+    // anything asks git, which this app does not have.)
     app.branch_index = 0;
-    try branches_mod.startBranchDeleteMenu(&app);
+    try branches_mod.startBranchDelete(&app);
     try std.testing.expectEqual(Mode.normal, app.mode);
-
-    // A non-current local branch opens the delete menu with both options.
-    app.branch_index = 1;
-    try branches_mod.startBranchDeleteMenu(&app);
-    try std.testing.expectEqual(Mode.menu, app.mode);
-    try std.testing.expectEqual(@as(usize, 2), app.active_menu.?.items.len);
-    try std.testing.expectEqual(MenuAction.force_delete_branch, app.active_menu.?.items[1].action);
+    try std.testing.expectEqualStrings("cannot delete the checked-out branch", app.message);
+    try std.testing.expect(app.confirm_target == .none);
 
     // Branch actions are unavailable on the Remotes/Tags tabs.
-    app.closeMenu();
+    app.branch_index = 1;
     app.branches_tab = .remotes;
-    try branches_mod.startBranchDeleteMenu(&app);
+    try branches_mod.startBranchDelete(&app);
     try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.confirm_target == .none);
+}
+
+/// A real repository for the branch delete tests, with one local branch per
+/// case `d` has to tell apart:
+///   merged    its commit is on main
+///   pushed    on its upstream, not on main
+///   unmerged  local commits only
+///   squashed  the same change is on main, as a different commit
+///   gone      was pushed, then the remote branch was deleted
+///   held      checked out in a second worktree (`wt`), with a commit of its own
+///   idle      checked out in a third worktree (`wt2`), no commit of its own
+const BranchDeleteRepo = struct {
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    app: App,
+    no_files: [0]model.FileStatus = .{},
+    dir_buf: [200]u8 = undefined,
+    dir: []const u8 = "",
+
+    const setup =
+        \\set -e
+        \\git init -q --bare remote.git
+        \\git init -q -b main repo
+        \\cd repo
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\git remote add origin ../remote.git
+        \\c() { echo "$1" >> "$2"; git add "$2"; git commit -qm "$1"; }
+        \\c base f.txt
+        \\git push -q -u origin main
+        \\git checkout -q -b merged && c merged-work m.txt && git checkout -q main && git merge -q --ff-only merged
+        \\git checkout -q -b unmerged && c unmerged-work u.txt && git checkout -q main
+        \\git checkout -q -b squashed && c squashed-work s.txt && git checkout -q main
+        \\git merge -q --squash squashed && git commit -qm "squashed-work (squash)"
+        \\git checkout -q -b pushed && c pushed-work p.txt && git push -q -u origin pushed && git checkout -q main
+        \\git checkout -q -b gone && c gone-work g.txt && git push -q -u origin gone && git checkout -q main
+        \\git push -q origin --delete gone && git fetch -q --prune
+        \\git worktree add -q ../wt -b held
+        \\(cd ../wt && echo held-work > h.txt && git add h.txt && git commit -qm held-work)
+        \\git worktree add -q ../wt2 -b idle
+        \\git push -q origin main
+    ;
+
+    /// `self` must stay where it is afterwards: the app's Git points at `env`.
+    fn init(self: *BranchDeleteRepo) !void {
+        const a = std.testing.allocator;
+        const tio = std.testing.io;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.dir = try std.fmt.bufPrint(&self.dir_buf, ".zig-cache/tmp/{s}", .{self.tmp.sub_path});
+        self.env = std.process.Environ.Map.init(a);
+        errdefer self.env.deinit();
+        try testGitEnv(&self.env, self.dir);
+        try testRunSetup(a, tio, &self.env, self.dir, setup);
+
+        self.no_files = .{};
+        self.app = try testApp(a, &self.no_files);
+        errdefer deinitTestApp(&self.app);
+        const repo = try std.fs.path.join(a, &.{ self.dir, "repo" });
+        defer a.free(repo);
+        self.app.git = try git_mod.Git.initAt(a, tio, &self.env, repo);
+        self.app.focus = .branches;
+        self.app.branches_tab = .local;
+        try self.reload();
+    }
+
+    fn deinit(self: *BranchDeleteRepo) void {
+        const a = std.testing.allocator;
+        if (self.app.mutation_requested) |job| job.deinit(page_alloc);
+        self.app.mutation_requested = null;
+        for (self.app.data.branches) |*b| b.deinit(a);
+        a.free(self.app.data.branches);
+        self.app.data.replaceWorktrees(a, &.{});
+        self.app.git.deinit();
+        deinitTestApp(&self.app);
+        self.env.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// Load the branch and worktree lists, as a refresh would.
+    fn reload(self: *BranchDeleteRepo) !void {
+        const a = std.testing.allocator;
+        for (self.app.data.branches) |*b| b.deinit(a);
+        a.free(self.app.data.branches);
+        self.app.data.branches = &.{};
+        self.app.data.branches = try self.app.git.loadBranches();
+        self.app.data.replaceWorktrees(a, try self.app.git.loadWorktrees());
+    }
+
+    /// Put the Branches cursor on `name`.
+    fn select(self: *BranchDeleteRepo, name: []const u8) !void {
+        for (self.app.data.branches, 0..) |b, i| {
+            if (std.mem.eql(u8, b.name, name)) {
+                self.app.branch_index = i;
+                return;
+            }
+        }
+        return error.NoSuchBranch;
+    }
+
+    fn exists(self: *BranchDeleteRepo, name: []const u8) !bool {
+        const a = std.testing.allocator;
+        const ref = try std.fmt.allocPrint(a, "refs/heads/{s}", .{name});
+        defer a.free(ref);
+        var r = try self.app.git.exec(&.{ "rev-parse", "--verify", "--quiet", ref });
+        defer r.deinit(a);
+        return r.ok();
+    }
+
+    /// Whether `sub` (a directory next to the repository) still exists.
+    fn dirExists(self: *BranchDeleteRepo, sub: []const u8) !bool {
+        const a = std.testing.allocator;
+        const path = try std.fs.path.join(a, &.{ self.dir, sub });
+        defer a.free(path);
+        _ = std.Io.Dir.statFile(.cwd(), std.testing.io, path, .{}) catch return false;
+        return true;
+    }
+
+    /// Run the queued mutation the way the TUI loop does, then refresh.
+    fn runQueued(self: *BranchDeleteRepo) !void {
+        const job = self.app.takeMutation() orelse return error.NothingQueued;
+        const result: ?git_mod.ExecResult = job.run(page_alloc, self.app.git.io, self.app.git.environ, self.app.git.root, self.app.git.git_dir) catch null;
+        try self.app.completeMutation(job, result, page_alloc);
+        try self.reload();
+    }
+
+    /// Whether the command log holds an entry starting with `prefix`.
+    fn logged(self: *BranchDeleteRepo, prefix: []const u8) bool {
+        for (self.app.git.command_log.items) |entry| {
+            if (std.mem.startsWith(u8, entry, prefix)) return true;
+        }
+        return false;
+    }
+};
+
+test "d asks before deleting a fully merged branch, with the plain prompt" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // `merged` is on main. `pushed` is not, but its upstream has every commit.
+    // Neither loses any work, so both get the plain prompt, not the forced one.
+    for ([_][]const u8{ "merged", "pushed" }) |name| {
+        try t.select(name);
+        try app.handleKey(.{ .codepoint = 'd' });
+        try std.testing.expectEqual(Mode.confirmation, app.mode);
+        try std.testing.expectEqual(@as(?Confirmation, .delete_fully_merged_branch), app.pending_confirmation);
+        try std.testing.expect(app.mutation_requested == null);
+        var buf: [256]u8 = undefined;
+        var want_buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "Delete branch {s}?", .{name}), app.confirmationText(&buf));
+
+        // Declining leaves the branch, and nothing behind to act on later.
+        try app.handleKey(.{ .codepoint = 'n' });
+        try std.testing.expectEqual(Mode.normal, app.mode);
+        try std.testing.expect(app.confirm_target == .none);
+        try std.testing.expect(app.mutation_requested == null);
+        try std.testing.expect(try t.exists(name));
+
+        try app.handleKey(.{ .codepoint = 'd' });
+        try app.handleKey(.{ .codepoint = 'y' });
+        try std.testing.expectEqual(Mode.normal, app.mode);
+        try t.runQueued();
+        try std.testing.expect(!try t.exists(name));
+        // The status line is git's own, which names the tip the branch had.
+        try std.testing.expect(std.mem.startsWith(u8, app.message, "Deleted branch "));
+        try std.testing.expect(std.mem.indexOf(u8, app.message, "(was ") != null);
+    }
+    // The command log shows what really ran, and keeps each old tip.
+    try std.testing.expect(t.logged("git branch -D -- merged"));
+    try std.testing.expect(t.logged("# Deleted branch merged (was "));
+    try std.testing.expect(t.logged("# Deleted branch pushed (was "));
+    try std.testing.expect(app.confirm_target == .none);
+}
+
+test "d asks with the forced prompt before deleting a branch that is not fully merged" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // Local commits only, a squash merge, and a merged pull request whose
+    // remote branch is gone: git calls all three unmerged.
+    for ([_][]const u8{ "unmerged", "squashed", "gone" }) |name| {
+        try t.select(name);
+        try app.handleKey(.{ .codepoint = 'd' });
+        try std.testing.expectEqual(Mode.confirmation, app.mode);
+        try std.testing.expectEqual(@as(?Confirmation, .delete_branch), app.pending_confirmation);
+        try std.testing.expect(app.mutation_requested == null);
+        var buf: [256]u8 = undefined;
+        const text = app.confirmationText(&buf);
+        try std.testing.expect(std.mem.startsWith(u8, text, name));
+        try std.testing.expect(std.mem.indexOf(u8, text, "is not fully merged") != null);
+
+        try app.handleKey(.{ .codepoint = 'n' });
+        try std.testing.expectEqual(Mode.normal, app.mode);
+        try std.testing.expect(app.confirm_target == .none);
+        try std.testing.expect(app.mutation_requested == null);
+        try std.testing.expect(try t.exists(name));
+
+        // Confirming deletes it, unmerged or not.
+        try app.handleKey(.{ .codepoint = 'd' });
+        try app.handleKey(.{ .codepoint = 'y' });
+        try std.testing.expectEqual(Mode.normal, app.mode);
+        try t.runQueued();
+        try std.testing.expect(!try t.exists(name));
+    }
+}
+
+test "skip_confirm has one flag for fully merged branch deletes and one for all of them" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // Both ask by default.
+    try std.testing.expect(!app.config.skip_confirm.delete_fully_merged_branch);
+    try std.testing.expect(!app.config.skip_confirm.delete_branch);
+
+    // `delete_fully_merged_branch` turns off only the question that guards no
+    // work: a merged branch goes at once, an unmerged one still asks.
+    app.config.applyBytes("skip_confirm.delete_fully_merged_branch = true");
+    try t.select("merged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.pending_confirmation == null);
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("merged"));
+
+    try t.select("unmerged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_branch), app.pending_confirmation);
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expect(try t.exists("unmerged"));
+
+    // `delete_branch` is every branch delete, so on its own it turns off both
+    // questions. It never leaves the merged one on with the forced one off.
+    app.config.applyBytes("skip_confirm.delete_fully_merged_branch = false\nskip_confirm.delete_branch = true");
+    try t.select("pushed");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.pending_confirmation == null);
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("pushed"));
+
+    try t.select("unmerged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.pending_confirmation == null);
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("unmerged"));
+}
+
+test "a branch whose commits are on main counts as merged from any branch" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // Stand on a branch cut from the first commit: `merged` is no longer part
+    // of HEAD and has no upstream, so git's own `-d` refuses it. It is on main
+    // all the same, and that is what counts.
+    var r = try app.git.exec(&.{ "checkout", "-q", "-b", "side", "main~2" });
+    r.deinit(std.testing.allocator);
+    try t.reload();
+    var d = try app.git.exec(&.{ "branch", "-d", "--", "merged" });
+    const refused = !d.ok();
+    d.deinit(std.testing.allocator);
+    try std.testing.expect(refused);
+
+    try t.select("merged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_fully_merged_branch), app.pending_confirmation);
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("merged"));
+
+    // `unmerged` is on neither, so it gets the forced prompt.
+    try t.select("unmerged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_branch), app.pending_confirmation);
+    try app.handleKey(.{ .codepoint = 'n' });
+}
+
+test "d on a branch another worktree holds offers to remove or detach that worktree" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // The list knows which branches are held, and by whom.
+    try std.testing.expect(app.branchHeldElsewhere("held"));
+    try std.testing.expect(app.branchHeldElsewhere("idle"));
+    try std.testing.expect(!app.branchHeldElsewhere("main")); // this worktree's own
+    try std.testing.expect(!app.branchHeldElsewhere("merged"));
+
+    // The menu comes first.
+    try t.select("held");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.menu, app.mode);
+    try std.testing.expectEqual(@as(usize, 2), app.active_menu.?.items.len);
+    try std.testing.expectEqualStrings("held is checked out in a worktree", app.active_menu.?.title);
+    try std.testing.expect(std.mem.endsWith(u8, app.active_menu.?.subtitle.?, "/wt"));
+
+    // Backing out of the menu leaves everything as it was.
+    try app.handleKey(.{ .codepoint = 'q' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(app.confirm_target == .none);
+    try std.testing.expect(try t.exists("held"));
+
+    // Detach. `held` has a commit of its own, so the forced prompt follows,
+    // and it says what happens to the worktree.
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = 'j' });
+    try std.testing.expectEqual(MenuAction.detach_worktree_delete_branch, app.active_menu.?.items[app.active_menu.?.index].action);
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_branch), app.pending_confirmation);
+    var buf: [1200]u8 = undefined;
+    var text = app.confirmationText(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, text, "held is not fully merged. Detach worktree "));
+    try std.testing.expect(std.mem.endsWith(u8, text, "/wt and delete it anyway?"));
+    // The worktree stays, on a detached HEAD, and the branch goes.
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("held"));
+    try std.testing.expect(try t.dirExists("wt"));
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "Deleted branch held (was "));
+    try std.testing.expect(t.logged("git -C "));
+    var saw_detached = false;
+    for (app.data.worktrees) |wt| {
+        if (std.mem.endsWith(u8, wt.path, "/wt")) saw_detached = std.mem.eql(u8, wt.branch, "(detached)");
+    }
+    try std.testing.expect(saw_detached);
+
+    // Remove. `idle` has nothing of its own, so the plain prompt follows.
+    try t.select("idle");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.menu, app.mode);
+    try std.testing.expectEqual(MenuAction.remove_worktree_delete_branch, app.active_menu.?.items[0].action);
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_fully_merged_branch), app.pending_confirmation);
+    text = app.confirmationText(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Remove worktree "));
+    try std.testing.expect(std.mem.endsWith(u8, text, "/wt2 and delete branch idle?"));
+    // Nothing has run yet: declining here keeps the worktree and the branch.
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expect(try t.exists("idle"));
+    try std.testing.expect(try t.dirExists("wt2"));
+
+    // The clean worktree is removed and the branch deleted in one go.
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("idle"));
+    try std.testing.expect(!try t.dirExists("wt2"));
+    try std.testing.expect(!app.branchHeldElsewhere("idle"));
+}
+
+test "a worktree with changes is removed only after a second, explicit yes" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+    const a = std.testing.allocator;
+    try testRunSetup(a, std.testing.io, &t.env, t.dir, "echo scratch > wt2/untracked.txt && echo scratch > wt/untracked.txt");
+
+    // From the Branches panel: remove the worktree holding `idle`. Git refuses
+    // because of the untracked file, and that becomes a question, not an error.
+    try t.select("idle");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter }); // menu: remove
+    try app.handleKey(.{ .codepoint = 'y' }); // delete idle?
+    try t.runQueued();
+    try std.testing.expectEqual(Mode.confirmation, app.mode);
+    try std.testing.expectEqual(@as(?Confirmation, .force_remove_worktree), app.pending_confirmation);
+    var buf: [1200]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, app.confirmationText(&buf), "modified or untracked files") != null);
+    // Nothing happened yet: the first step failed, so the branch was left alone.
+    try std.testing.expect(try t.exists("idle"));
+    try std.testing.expect(try t.dirExists("wt2"));
+
+    // Declining keeps both.
+    try app.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expect(app.confirm_target == .none);
+    try std.testing.expect(try t.exists("idle"));
+    try std.testing.expect(try t.dirExists("wt2"));
+
+    // Agreeing removes the worktree with --force and then deletes the branch.
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expect(!try t.exists("idle"));
+    try std.testing.expect(!try t.dirExists("wt2"));
+    try std.testing.expect(t.logged("git worktree remove --force -- "));
+
+    // From the Worktrees tab the same refusal gets the same question, and the
+    // branch the worktree had checked out is not touched.
+    app.focus = .files;
+    app.files_tab = .worktrees;
+    for (app.data.worktrees, 0..) |wt, i| {
+        if (std.mem.endsWith(u8, wt.path, "/wt")) app.worktree_index = i;
+    }
+    try app.removeSelectedWorktree();
+    try std.testing.expectEqual(@as(?Confirmation, .remove_worktree), app.pending_confirmation);
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expectEqual(@as(?Confirmation, .force_remove_worktree), app.pending_confirmation);
+    try std.testing.expect(try t.dirExists("wt"));
+    try app.handleKey(.{ .codepoint = 'y' });
+    try t.runQueued();
+    try std.testing.expect(!try t.dirExists("wt"));
+    try std.testing.expect(try t.exists("held"));
+}
+
+test "a range delete asks once for the whole range, and leaves held branches alone" {
+    var t: BranchDeleteRepo = undefined;
+    try t.init();
+    defer t.deinit();
+    const app = &t.app;
+
+    // Order the list by name so the ranges below are easy to read:
+    // gone held idle main(first, current) merged pushed squashed unmerged.
+    app.git.branch_sort = .alphabetical;
+    try t.reload();
+
+    // A range that includes a branch held by a worktree deletes nothing.
+    try t.select("gone");
+    try app.handleKey(.{ .codepoint = 'v' });
+    try t.select("held");
+    try std.testing.expect(app.rangeActive());
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(Mode.normal, app.mode);
+    try std.testing.expect(std.mem.startsWith(u8, app.message, "some selected branches are checked out in other worktrees"));
+    try std.testing.expect(try t.exists("gone"));
+    try std.testing.expect(try t.exists("held"));
+    try std.testing.expect(app.confirm_target == .none);
+    app.clearRange();
+
+    // merged + pushed: both safe, so the range gets the plain prompt, once.
+    var buf: [256]u8 = undefined;
+    try t.select("merged");
+    try app.handleKey(.{ .codepoint = 'v' });
+    try t.select("pushed");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_fully_merged_branch), app.pending_confirmation);
+    try std.testing.expectEqualStrings("Delete 2 branches?", app.confirmationText(&buf));
+    try std.testing.expect(try t.exists("merged"));
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(!try t.exists("merged"));
+    try std.testing.expect(!try t.exists("pushed"));
+    try std.testing.expect(!app.rangeActive());
+    try std.testing.expectEqualStrings("deleted 2 branches", app.message);
+    try std.testing.expect(t.logged("# Deleted branch merged (was "));
+    try std.testing.expect(t.logged("# Deleted branch pushed (was "));
+    try t.reload();
+
+    // squashed + unmerged: the forced prompt, once for the pair.
+    try t.select("squashed");
+    try app.handleKey(.{ .codepoint = 'v' });
+    try t.select("unmerged");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqual(@as(?Confirmation, .delete_branch), app.pending_confirmation);
+    try std.testing.expectEqualStrings("Some of the 2 selected branches are not fully merged. Delete them anyway?", app.confirmationText(&buf));
+    try std.testing.expect(try t.exists("squashed"));
+    try app.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(!try t.exists("squashed"));
+    try std.testing.expect(!try t.exists("unmerged"));
+    try std.testing.expect(!app.rangeActive());
 }
 
 test "staging cursor navigation clamps, ranges, and tears down cleanly" {

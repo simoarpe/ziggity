@@ -16,7 +16,40 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Changed
+- Deleting a local branch (`d` on the Local tab) is now a single action that
+  always asks first. The menu that made you choose between "Delete branch" and
+  "Force delete branch" is gone, and ziggity checks the branch itself:
+  - If all its commits are also on the current branch, on its upstream, or on
+    `main` / `master`, no work is lost and it asks "Delete branch x?".
+  - Otherwise it asks "x is not fully merged. Delete it anyway?", under a
+    "Force delete branch" title.
+  - A range selection asks once for the whole range.
+
+  Two settings turn the questions off.
+  `skip_confirm.delete_fully_merged_branch = true` skips only the first, so
+  the one that protects unmerged commits stays.
+  `skip_confirm.delete_branch = true` skips both.
+
+  Before, the plain delete failed with git's error on every branch git calls
+  unmerged, which includes every squash merged branch and every merged pull
+  request whose remote branch was deleted. The force delete removed any branch
+  with no question at all.
+- A local branch that another worktree has checked out can now be deleted
+  from the Branches panel. `d` offers to remove that worktree, or to detach it
+  and keep its files, and then asks and deletes the branch. Before, both
+  delete items failed with git's error. These branches are now marked
+  `(worktree)` in the list.
+- Removing a worktree that has modified or untracked files, or submodules, now
+  asks whether to remove it anyway instead of failing with git's error. This
+  applies on the Worktrees tab too. Set
+  `skip_confirm.force_remove_worktree = true` to skip the question.
+
 ### Fixed
+- A deleted branch can be found again: the status line and the command log
+  (`@`) now show the commit it pointed at ("Deleted branch x (was abc1234)").
+  The command log also shows the command that really ran. A forced delete used
+  to be listed as `git branch -d`, without the branch name.
 - `wrap_diff = true` in the config file now takes effect, so the diff panels
   can start with long lines wrapped. The setting was documented but never read,
   which left `ctrl+w` on every launch as the only way to turn wrapping on. Two

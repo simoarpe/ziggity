@@ -237,6 +237,24 @@ The animation itself is in the [README](../README.md).
   (`g`), force checkout (`F`), tag (`T`), move commits to a new branch (`N`),
   open the pull request (`G`, the branch's own PR/MR if it has one, else the
   create page), sort menu (`s`), copy the branch / tag / remote name (`y`).
+- Deleting a local branch (`d`) is one action that works out what the branch
+  needs, and it always asks first. If all its commits are also on the current
+  branch, on its upstream, or on `main` / `master`, no work is lost and the
+  question is a plain "Delete branch x?". Otherwise the question says the
+  branch is not fully merged, under a "Force delete branch" title, so the two
+  are easy to tell apart. Set `skip_confirm.delete_fully_merged_branch = true`
+  to turn off just the first question and keep the one that protects unmerged
+  commits, or `skip_confirm.delete_branch = true` to turn off both. A range
+  selection asks once for the whole range. The status line and the command
+  log (`@`) keep the commit each deleted branch pointed at, so you can create
+  it again.
+- A branch checked out in another worktree is marked `(worktree)` in the
+  list. Git will not delete it while that worktree holds it, so `d` offers to
+  remove the worktree, or to detach it (the worktree and its files stay, on a
+  detached HEAD), and then asks and deletes the branch. A worktree with
+  modified or untracked files is removed only after one more confirmation. The
+  same question appears when you remove such a worktree from the Worktrees
+  tab.
 - Pull/merge request status per branch: after the sync status, each local
   branch shows its PR/MR as a state coloured `#<number> - <State>` (green Open,
   yellow Draft, purple Merged, red Closed). Fork PRs are ignored so they never

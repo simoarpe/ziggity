@@ -3592,6 +3592,15 @@ fn drawConfirmPopup(root: vaxis.Window, app: *app_mod.App) void {
         .discard_selection => "Discard changes",
         .drop_stash => "Drop stash",
         .reset_hard => "Hard reset",
+        .delete_fully_merged_branch => switch (app.confirm_target) {
+            .delete_branches => |d| if (d.names.len > 1) "Delete branches" else "Delete branch",
+            else => "Delete branch",
+        },
+        .delete_branch => switch (app.confirm_target) {
+            .delete_branches => |d| if (d.names.len > 1) "Force delete branches" else "Force delete branch",
+            else => "Force delete branch",
+        },
+        .force_remove_worktree => "Remove worktree",
     };
     // Wrap the message so a long prompt (e.g. a worktree path) stays readable
     // inside the box instead of being clipped, growing the popup's height.
@@ -4205,6 +4214,13 @@ fn drawBranches(win: vaxis.Window, app: *const app_mod.App) void {
         } else {
             const line = std.fmt.bufPrint(&buf, "{c} {s}", .{ marker, branch.name }) catch branch.name;
             end = printSpan(win, row, end, line, base);
+        }
+
+        // A branch another worktree has checked out says so: git will not
+        // delete or check it out here while that worktree holds it.
+        if (app.branches_tab == .local and !branch.current and app.branchHeldElsewhere(branch.name)) {
+            end = printSpan(win, row, end, " ", base);
+            end = printSpan(win, row, end, "(worktree)", dimmed(base));
         }
 
         // The Remotes tab shows just the ref name. Local branches show their

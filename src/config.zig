@@ -302,6 +302,19 @@ pub const ConfirmSkips = struct {
     /// Skip the confirmation before the pull menu's "Reset to remote" hard reset.
     /// Off by default: it discards local commits, so it asks first.
     pull_reset_upstream: bool = false,
+    /// Skip the prompt before `d` deletes a local branch that is fully merged:
+    /// every commit of it is also on HEAD, on its upstream, or on a main
+    /// branch, so only the branch itself goes. Off by default.
+    delete_fully_merged_branch: bool = false,
+    /// Skip the prompt before `d` deletes any local branch, fully merged or
+    /// not. For a branch that is not fully merged that loses the commits found
+    /// nowhere else, so this is the flag to leave off when only the routine
+    /// question should go. Off by default.
+    delete_branch: bool = false,
+    /// Skip the prompt before removing, with `--force`, a worktree that has
+    /// modified or untracked files, or submodules. Off by default: those files
+    /// are deleted with the worktree.
+    force_remove_worktree: bool = false,
 
     // Opt-in prompts: these default to true (no prompt), matching how ziggity
     // has always behaved. Set one to false to be asked first.

@@ -114,7 +114,10 @@ the written reference. Every binding is remappable, see
   branch)
 - `R`: rename the selected local branch (refresh elsewhere)
 - `f`: fast forward the selected local branch (fetch elsewhere)
-- `d`: delete the selected local branch (menu: delete, or force delete)
+- `d`: delete the selected local branch, or every branch in a range. It
+  always asks first, and says so when the branch has commits found nowhere
+  else. A branch checked out in another worktree offers to remove or detach
+  that worktree first.
 - `M` / `r`: merge the selected branch / rebase the current branch onto it
 - `g` / `F` (Branches Local): reset to the branch / force checkout
 - `T` / `N` (Branches Local): tag the branch / move its commits to a new

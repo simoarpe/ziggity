@@ -318,6 +318,9 @@ skip_confirm.undo = false
 skip_confirm.force_push = false        # auto --force-with-lease when a push is rejected
 skip_confirm.force_push_plain = false  # auto --force when force-with-lease is rejected
 skip_confirm.pull_reset_upstream = false  # confirm the pull menu's "Reset to remote"
+skip_confirm.delete_fully_merged_branch = false  # confirm before `d` deletes a fully merged local branch (no commits are lost)
+skip_confirm.delete_branch = false     # confirm before `d` deletes any local branch, fully merged or not; true also covers the line above
+skip_confirm.force_remove_worktree = false  # confirm before removing a worktree that has modified or untracked files
 
 # A few destructive actions have always run without asking. Their prompt is
 # opt-in: these default to true (no prompt), so set one to false to be asked.
