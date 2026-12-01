@@ -491,8 +491,9 @@ const AiGenRun = struct {
     staged_signature: u64 = 0,
     result: ?[]u8 = null,
     failed: bool = false,
-    /// On failure, a short reason from the ai_command's stderr (owned), surfaced
-    /// in the status bar so the user sees *why* generation failed. Null if none.
+    /// On failure, a short reason (owned): the ai_command's stderr, or what is
+    /// wrong with the configured instructions file. Surfaced in the dialog and
+    /// the status bar so the user sees *why* generation failed. Null if none.
     error_detail: ?[]u8 = null,
 
     fn free(self: *AiGenRun) void {
@@ -556,6 +557,9 @@ const PrGenRun = struct {
     title: ?[]u8 = null,
     body: ?[]u8 = null,
     failed: bool = false,
+    /// On failure, a short reason (owned) for the preview: an unusable
+    /// instructions file, or the ai_command's own error. Null if none.
+    error_detail: ?[]u8 = null,
 
     fn free(self: *PrGenRun) void {
         async_allocator.free(self.command);
@@ -567,6 +571,8 @@ const PrGenRun = struct {
         if (self.body) |b| async_allocator.free(b);
         self.title = null;
         self.body = null;
+        if (self.error_detail) |e| async_allocator.free(e);
+        self.error_detail = null;
     }
 };
 
@@ -587,7 +593,7 @@ fn prGenWorker(pr: *PrGenRun) void {
     const diff: []const u8 = wgit.refDiff(pr.base, pr.target, pr.three_dot) catch "";
     defer if (diff.len != 0) async_allocator.free(@constCast(diff));
     const ctx = aiauthor_mod.DocContext{ .subject = pr.subject, .commit_log = log, .diff = diff };
-    if (aiauthor_mod.generatePrDoc(async_allocator, &wgit, pr.command, ctx, pr.instructions)) |doc| {
+    if (aiauthor_mod.generatePrDoc(async_allocator, &wgit, pr.command, ctx, pr.instructions, &pr.error_detail)) |doc| {
         pr.title = doc.title;
         pr.body = doc.body;
         pr.failed = false;
@@ -949,7 +955,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 if (pr_gen_future) |*f| {
                     f.await(io);
                     pr_gen_future = null;
-                    app.applyPrDoc(pr_gen_run.generation, if (pr_gen_run.failed) null else pr_gen_run.title, if (pr_gen_run.failed) null else pr_gen_run.body) catch {};
+                    app.applyPrDoc(pr_gen_run.generation, if (pr_gen_run.failed) null else pr_gen_run.title, if (pr_gen_run.failed) null else pr_gen_run.body, pr_gen_run.error_detail) catch {};
                     pr_gen_run.free();
                     render_needed = true;
                 }
@@ -1307,7 +1313,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 };
                 app.clearPrRequest();
                 pr_gen_future = io.concurrent(prGenWorker, .{&pr_gen_run}) catch blk: {
-                    app.applyPrDoc(pr_gen_run.generation, null, null) catch {};
+                    app.applyPrDoc(pr_gen_run.generation, null, null, null) catch {};
                     pr_gen_run.free();
                     break :blk null;
                 };
@@ -2925,7 +2931,24 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
     }
     if (app.pr_doc_failed) {
         app.pr_doc_max_scroll = 0;
-        print(win, 0, 0, "PR generation failed (check that ai_command works).", st.warning);
+        if (app.pr_doc_error) |detail| {
+            // The reason can be a long path, so wrap it instead of clipping it.
+            // Bound it to the buffer, backing off to a UTF-8 boundary.
+            var end: usize = @min(detail.len, 480);
+            while (end > 0 and end < detail.len and (detail[end] & 0xC0) == 0x80) end -= 1;
+            var buf: [512]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "PR generation failed: {s}", .{detail[0..end]}) catch "PR generation failed.";
+            var segs: [6][]const u8 = undefined;
+            const n = wrapText(text, cw, &segs);
+            var row: u16 = 0;
+            for (segs[0..n]) |seg| {
+                if (row >= footer_row) break;
+                drawDialogRow(win, app, row, seg, st.warning);
+                row += 1;
+            }
+        } else {
+            print(win, 0, 0, "PR generation failed (check that ai_command works).", st.warning);
+        }
         print(win, footer_row, 0, "r retry   esc close", st.bottom_accent);
         return;
     }

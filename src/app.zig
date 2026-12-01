@@ -4062,6 +4062,10 @@ pub const App = struct {
     pr_doc_scroll: usize = 0,
     pr_doc_max_scroll: usize = 0,
     pr_doc_failed: bool = false,
+    /// Why the last PR-doc generation failed (owned), shown in the preview: an
+    /// unusable instructions file or the ai_command's own error. Null when it
+    /// succeeded or gave no reason.
+    pr_doc_error: ?[]u8 = null,
     /// The branch ref being described, held while the base-ref prompt is open.
     pr_prompt_target: []u8 = &.{},
     /// When set (owned), the base-ref prompt prefills with this instead of the
@@ -4673,6 +4677,7 @@ pub const App = struct {
         self.clearPrRequest();
         self.allocator.free(self.pr_doc_title);
         self.allocator.free(self.pr_doc_body);
+        if (self.pr_doc_error) |e| self.allocator.free(e);
         self.allocator.free(self.pr_doc_subject);
         self.allocator.free(self.pr_prompt_target);
         self.allocator.free(self.pr_base_prefill);
@@ -11651,6 +11656,7 @@ pub const App = struct {
 
         self.pr_gen_active = true;
         self.pr_doc_failed = false;
+        try self.setPrDocError(null);
         self.pr_doc_scroll = 0;
         self.freePrDoc();
         self.allocator.free(self.pr_doc_subject);
@@ -11675,17 +11681,30 @@ pub const App = struct {
         self.pr_doc_body = &.{};
     }
 
-    /// TUI-loop hook: a PR-doc worker finished (`title`/`body` null on failure).
-    /// A result for a superseded request or a closed preview is discarded.
-    pub fn applyPrDoc(self: *App, generation: u64, title: ?[]const u8, body: ?[]const u8) !void {
+    /// Replace the remembered PR-doc failure reason (owned copy of `detail`, or null).
+    fn setPrDocError(self: *App, detail: ?[]const u8) !void {
+        if (self.pr_doc_error) |e| self.allocator.free(e);
+        self.pr_doc_error = null;
+        if (detail) |d| self.pr_doc_error = try self.allocator.dupe(u8, d);
+    }
+
+    /// TUI-loop hook: a PR-doc worker finished (`title`/`body` null on failure,
+    /// with `err_detail` saying why when the worker knows). A result for a
+    /// superseded request or a closed preview is discarded.
+    pub fn applyPrDoc(self: *App, generation: u64, title: ?[]const u8, body: ?[]const u8, err_detail: ?[]const u8) !void {
         self.pr_gen_active = false;
         if (generation != self.pr_gen_generation or self.mode != .pr_preview) return;
         if (title == null or body == null) {
             self.pr_doc_failed = true;
-            try self.setMessage("PR generation failed", .{});
+            try self.setPrDocError(err_detail);
+            if (err_detail) |d|
+                try self.setMessage("PR generation failed: {s}", .{d})
+            else
+                try self.setMessage("PR generation failed", .{});
             return;
         }
         self.freePrDoc();
+        try self.setPrDocError(null);
         self.pr_doc_title = try self.allocator.dupe(u8, title.?);
         self.pr_doc_body = try self.allocator.dupe(u8, body.?);
         self.pr_doc_failed = false;
@@ -20644,10 +20663,19 @@ test "generatePrDoc runs the ai_command and returns a split title + body" {
 
     const ctx = aiauthor_mod.DocContext{ .subject = "branch feature vs main", .commit_log = "- add feature", .diff = "diff --git a/f b/f" };
     // Fake ai_command: ignores stdin (the piped prompt), prints a title + body.
-    var doc = try aiauthor_mod.generatePrDoc(a, &g, "printf 'Add the feature\\n\\n## Summary\\nDoes the thing.'", ctx, "");
+    var detail: ?[]u8 = null;
+    var doc = try aiauthor_mod.generatePrDoc(a, &g, "printf 'Add the feature\\n\\n## Summary\\nDoes the thing.'", ctx, "", &detail);
     defer doc.deinit(a);
     try std.testing.expectEqualStrings("Add the feature", doc.title);
     try std.testing.expectEqualStrings("## Summary\nDoes the thing.", doc.body);
+    try std.testing.expect(detail == null);
+
+    // A command that exits non-zero fails with the first line of its stderr as
+    // the reason, as commit generation does.
+    var why: ?[]u8 = null;
+    defer if (why) |w| a.free(w);
+    try std.testing.expectError(aiauthor_mod.GenError.AiCommandFailed, aiauthor_mod.generatePrDoc(a, &g, "echo 'model not supported' >&2; exit 3", ctx, "", &why));
+    try std.testing.expectEqualStrings("model not supported", why.?);
 }
 
 test "loadInstructions is opt-in by config path (empty loads nothing)" {
@@ -20671,21 +20699,156 @@ test "loadInstructions is opt-in by config path (empty loads nothing)" {
     defer g.deinit();
 
     // Empty path loads nothing, even though the conventional file exists.
-    try std.testing.expect(aiauthor_mod.loadInstructions(a, &g, "") == null);
+    try std.testing.expect((try aiauthor_mod.loadInstructions(a, &g, "")) == null);
 
     // A resolved (absolute) path loads the file. The config layer resolves paths
     // against the config-file directory before they reach here; `g.root` is the
     // absolute repo root.
     const abs = try std.fs.path.join(a, &.{ g.root, ".ziggity/commit-instructions.md" });
     defer a.free(abs);
-    const c = aiauthor_mod.loadInstructions(a, &g, abs).?;
+    const c = (try aiauthor_mod.loadInstructions(a, &g, abs)).?;
     defer a.free(c);
     try std.testing.expectEqualStrings("FILE", c);
 
-    // A missing file yields null (no hidden search of other locations).
+    // A path that is set but missing is an error: there is no hidden search of
+    // other locations, and no silent fallback to "no instructions" either.
     const miss = try std.fs.path.join(a, &.{ g.root, "nope.md" });
     defer a.free(miss);
-    try std.testing.expect(aiauthor_mod.loadInstructions(a, &g, miss) == null);
+    try std.testing.expectError(error.InstructionsNotFound, aiauthor_mod.loadInstructions(a, &g, miss));
+}
+
+test "loadInstructions accepts a file at the size limit and rejects a larger one" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q -b main
+    );
+    var g = try git_mod.Git.initAt(a, tio, &env, dir_path);
+    defer g.deinit();
+
+    const max = aiauthor_mod.max_instructions_bytes;
+    const bytes = try a.alloc(u8, max + 1);
+    defer a.free(bytes);
+    @memset(bytes, 'x');
+
+    // Exactly the documented maximum still loads, whole.
+    const at_limit = try std.fs.path.join(a, &.{ g.root, "at-limit.md" });
+    defer a.free(at_limit);
+    try std.Io.Dir.writeFile(.cwd(), tio, .{ .sub_path = at_limit, .data = bytes[0..max] });
+    const loaded = (try aiauthor_mod.loadInstructions(a, &g, at_limit)).?;
+    defer a.free(loaded);
+    try std.testing.expectEqual(max, loaded.len);
+
+    // One byte more is rejected rather than truncated or ignored.
+    const over = try std.fs.path.join(a, &.{ g.root, "over.md" });
+    defer a.free(over);
+    try std.Io.Dir.writeFile(.cwd(), tio, .{ .sub_path = over, .data = bytes });
+    try std.testing.expectError(error.InstructionsTooLarge, aiauthor_mod.loadInstructions(a, &g, over));
+
+    // The reason names the file, the limit and the actual size. The size is
+    // rounded up, so a file one byte over the limit does not read as the limit.
+    const why = try aiauthor_mod.instructionsErrorDetail(a, &g, over, error.InstructionsTooLarge);
+    defer a.free(why);
+    try std.testing.expectEqualStrings("over.md is over 64 KB (64.1 KB)", why);
+}
+
+test "an unusable instructions file fails AI generation with a reason, before the AI call" {
+    const a = std.testing.allocator;
+    const tio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [160]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try testGitEnv(&env, dir_path);
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git init -q -b main
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\printf 'x\n' > f.txt && git add f.txt && git commit -qm base
+        \\printf 'y\n' >> f.txt && git add f.txt
+        \\printf 'Be brief.\n' > ok.md
+    );
+    var g = try git_mod.Git.initAt(a, tio, &env, dir_path); // sets git_dir for runAiCommand
+    defer g.deinit();
+
+    // The fake ai_command runs in the repo root and leaves a marker when it runs.
+    const command = "touch ai-ran; printf 'Add the feature\\n\\nDoes the thing.'";
+    const marker = try std.fs.path.join(a, &.{ g.root, "ai-ran" });
+    defer a.free(marker);
+    const miss = try std.fs.path.join(a, &.{ g.root, "nope.md" });
+    defer a.free(miss);
+    const ctx = aiauthor_mod.DocContext{ .subject = "branch feature vs main", .commit_log = "- add feature", .diff = "diff --git a/f b/f" };
+
+    // PR description: the configured file is missing.
+    var pr_why: ?[]u8 = null;
+    defer if (pr_why) |w| a.free(w);
+    try std.testing.expectError(error.InstructionsNotFound, aiauthor_mod.generatePrDoc(a, &g, command, ctx, miss, &pr_why));
+    // The reason leads with the file and what is wrong, then says where it looked.
+    const expected_why = try std.fmt.allocPrint(a, "nope.md not found in {s}", .{g.root});
+    defer a.free(expected_why);
+    try std.testing.expectEqualStrings(expected_why, pr_why.?);
+
+    // Commit message: same file, same outcome, on the staged change.
+    var commit_why: ?[]u8 = null;
+    defer if (commit_why) |w| a.free(w);
+    try std.testing.expectError(error.InstructionsNotFound, aiauthor_mod.generate(a, &g, command, .title, "", .{}, .forStaged(), miss, &commit_why));
+    try std.testing.expectEqualStrings(expected_why, commit_why.?);
+
+    // Neither failure reached the ai_command.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.statFile(.cwd(), tio, marker, .{}));
+
+    // With a usable file the same PR generation goes through, and the command runs.
+    const ok = try std.fs.path.join(a, &.{ g.root, "ok.md" });
+    defer a.free(ok);
+    var no_why: ?[]u8 = null;
+    var doc = try aiauthor_mod.generatePrDoc(a, &g, command, ctx, ok, &no_why);
+    defer doc.deinit(a);
+    try std.testing.expectEqualStrings("Add the feature", doc.title);
+    try std.testing.expect(no_why == null);
+    _ = try std.Io.Dir.statFile(.cwd(), tio, marker, .{});
+}
+
+test "a failed PR generation keeps its reason for the preview and a success clears it" {
+    const allocator = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer deinitTestApp(&app);
+
+    const reason = "pr-instructions.md is over 64 KB (70.4 KB)";
+    app.mode = .pr_preview;
+    app.pr_gen_active = true;
+    try app.applyPrDoc(app.pr_gen_generation, null, null, reason);
+    try std.testing.expect(!app.pr_gen_active);
+    try std.testing.expect(app.pr_doc_failed);
+    try std.testing.expectEqualStrings(reason, app.pr_doc_error.?);
+    try std.testing.expectEqualStrings("PR generation failed: " ++ reason, app.message);
+
+    // A failure with no known reason falls back to the generic line.
+    try app.applyPrDoc(app.pr_gen_generation, null, null, null);
+    try std.testing.expect(app.pr_doc_failed);
+    try std.testing.expect(app.pr_doc_error == null);
+    try std.testing.expectEqualStrings("PR generation failed", app.message);
+
+    // A successful generation clears a previous reason.
+    try app.applyPrDoc(app.pr_gen_generation, null, null, reason);
+    try app.applyPrDoc(app.pr_gen_generation, "Add the feature", "Does the thing.", null);
+    try std.testing.expect(!app.pr_doc_failed);
+    try std.testing.expect(app.pr_doc_error == null);
+    try std.testing.expectEqualStrings("Add the feature", app.pr_doc_title);
 }
 
 test "merge commit's per-file preview shows the brought-in file (issue #22 follow-up)" {
@@ -21494,6 +21657,7 @@ fn deinitTestApp(app: *App) void {
     app.clearPrRequest();
     app.allocator.free(app.pr_doc_title);
     app.allocator.free(app.pr_doc_body);
+    if (app.pr_doc_error) |e| app.allocator.free(e);
     app.allocator.free(app.pr_doc_subject);
     app.allocator.free(app.pr_prompt_target);
     app.allocator.free(app.pr_base_prefill);

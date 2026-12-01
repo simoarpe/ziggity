@@ -104,6 +104,11 @@ ai.commit.instructions =            # e.g. ./commit-instructions.md
 #   ai.commit.instructions = ./commit-instructions.md    # next to the global .ini
 #   ai.commit.instructions = /home/you/.config/ziggity/commit-instructions.md
 #
+# An instructions file can be up to 64 KB. When a path is set but the file is
+# missing, unreadable, or larger than that, generation stops and shows the reason
+# instead of running without your instructions. The same holds for
+# ai.pr.instructions below.
+#
 # The same ai.command also powers pull request descriptions. On the Branches or
 # Commits panel, `ctrl+g` opens an "AI generate" menu with "Generate PR
 # description". On a branch it asks for a base ref (prefilled with the default

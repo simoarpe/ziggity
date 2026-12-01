@@ -16,6 +16,20 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Changed
+- An AI instructions file (`ai.commit.instructions`, `ai.pr.instructions`) can
+  now be up to 64 KB, up from 16 KB.
+
+### Fixed
+- An instructions file that is set but cannot be used no longer goes unnoticed.
+  Before, a file that was missing, unreadable, or over the size limit was
+  skipped without a word and the text was generated without your instructions.
+  Now the generation stops before the AI command runs and tells you why, for
+  example "pr-instructions.md is over 64 KB (70.4 KB)".
+- A failed PR description generation now shows the reason in the preview (the
+  first line of the AI command's error output), as commit message generation
+  already did.
+
 ## [0.70.0] - 2026-11-29
 
 ### Added

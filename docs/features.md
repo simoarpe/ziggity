@@ -121,6 +121,8 @@ live in that tool; nothing AI-related appears until it is configured. Then:
   point `ai.commit.instructions` at a Markdown file; it is opt-in (unset loads
   nothing) and located by that path, relative to the config file's directory or
   absolute. It is fed into the prompt and can use `# Title` / `# Body` sections.
+  A file that is set but cannot be used (missing, unreadable, or over 64 KB)
+  stops the generation with the reason, rather than being skipped.
   See [configuration.md](configuration.md) for details and an example.
 - The same `ai.command` also drafts pull request descriptions. On the Branches or
   Commits panel, `ctrl+g` opens an AI-generate menu with "Generate PR

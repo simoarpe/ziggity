@@ -146,8 +146,9 @@ pub fn generate(allocator: std.mem.Allocator, git: *git_mod.Git, command: []cons
     };
 
     // Optional commit-instructions file (opt-in via the config path), scoped to
-    // this field.
-    const raw_instr = loadInstructions(allocator, git, instructions_path);
+    // this field. A path that is set but unusable fails the generation here,
+    // before the AI call, with the reason in `err_out`.
+    const raw_instr = try loadInstructionsOrExplain(allocator, git, instructions_path, err_out);
     defer if (raw_instr) |r| allocator.free(r);
     const instr = if (raw_instr) |r| try composeFieldInstructions(allocator, r, field) else try allocator.dupe(u8, "");
     defer allocator.free(instr);
@@ -194,8 +195,17 @@ fn failureDetail(allocator: std.mem.Allocator, stderr: []const u8) !?[]u8 {
 
 // ---- Custom commit instructions (optional user file) ----------------------
 
-/// A commit-instructions file is a prompt fragment, not data; bound its size.
-const max_instructions_bytes: usize = 16 * 1024;
+/// An instructions file is a prompt fragment, not data, so its size is bounded:
+/// roomy enough for a long style guide, small enough that a wrong path (a log,
+/// a binary) is caught instead of being pasted into every prompt. The same bound
+/// as the config file itself (`Config.applyFile`). A file of exactly this size
+/// is still accepted.
+pub const max_instructions_bytes: usize = 64 * 1024;
+
+/// Why a configured instructions file could not be used. The path is opt-in, so
+/// each of these is a configuration problem to report, never a reason to
+/// generate quietly without the user's instructions.
+pub const InstructionsError = error{ InstructionsNotFound, InstructionsTooLarge, InstructionsUnreadable };
 
 /// Which prompt a section of the instructions file applies to. Text with no
 /// heading is `shared` (goes to both title and body).
@@ -205,11 +215,56 @@ const Bucket = enum { shared, title, body };
 /// the config layer against the directory of the config file that declared it,
 /// so it is absolute in normal use). An **empty path loads nothing** (returns
 /// null): the file is opt-in, with no implicit default location and no hidden
-/// search. Returns owned bytes, or null when the path is empty, or the file is
-/// absent or unreadable.
-pub fn loadInstructions(allocator: std.mem.Allocator, git: *git_mod.Git, path: []const u8) ?[]u8 {
+/// search. Returns owned bytes. A path that is set but cannot be used (missing,
+/// unreadable, or over `max_instructions_bytes`) is an `InstructionsError`; see
+/// `instructionsErrorDetail` for the message to show.
+pub fn loadInstructions(allocator: std.mem.Allocator, git: *git_mod.Git, path: []const u8) (InstructionsError || std.mem.Allocator.Error)!?[]u8 {
     if (path.len == 0) return null;
-    return std.Io.Dir.readFileAlloc(.cwd(), git.io, path, allocator, .limited(max_instructions_bytes)) catch null;
+    // The read fails as soon as its limit is reached, so allow one byte more than
+    // the documented maximum: only a file strictly larger than that is rejected.
+    return std.Io.Dir.readFileAlloc(.cwd(), git.io, path, allocator, .limited(max_instructions_bytes + 1)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound => error.InstructionsNotFound,
+        error.StreamTooLong => error.InstructionsTooLarge,
+        else => error.InstructionsUnreadable,
+    };
+}
+
+/// A short, user-facing reason for an `InstructionsError` on `path`, e.g.
+/// "pr-instructions.md is over 64 KB (70.4 KB)" or "pr-instructions.md not
+/// found in /home/me/.config/ziggity". The commit dialog shows it on one line
+/// and cuts what does not fit, so each message leads with the file name and
+/// what is wrong, and leaves the directory (which shows where a relative path
+/// was resolved) or the actual size for last. Caller owns the result.
+pub fn instructionsErrorDetail(allocator: std.mem.Allocator, git: *git_mod.Git, path: []const u8, err: InstructionsError) ![]u8 {
+    const name = std.fs.path.basename(path);
+    const dir = std.fs.path.dirname(path) orelse ".";
+    return switch (err) {
+        error.InstructionsNotFound => std.fmt.allocPrint(allocator, "{s} not found in {s}", .{ name, dir }),
+        error.InstructionsUnreadable => std.fmt.allocPrint(allocator, "cannot read {s} in {s}", .{ name, dir }),
+        error.InstructionsTooLarge => blk: {
+            const limit_kb = max_instructions_bytes / 1024;
+            const stat = std.Io.Dir.statFile(.cwd(), git.io, path, .{}) catch
+                break :blk std.fmt.allocPrint(allocator, "{s} is over {d} KB", .{ name, limit_kb });
+            // Tenths of a KB, rounded up, so a file one byte over the limit never
+            // reads as exactly the limit.
+            const tenths = (stat.size * 10 + 1023) / 1024;
+            break :blk std.fmt.allocPrint(allocator, "{s} is over {d} KB ({d}.{d} KB)", .{ name, limit_kb, tenths / 10, tenths % 10 });
+        },
+    };
+}
+
+/// Load the instructions for a generation, or fail it: on an `InstructionsError`
+/// the reason goes to `err_out` (when it can be allocated) and the error is
+/// returned, so no AI call is made with the user's instructions missing.
+fn loadInstructionsOrExplain(allocator: std.mem.Allocator, git: *git_mod.Git, path: []const u8, err_out: *?[]u8) !?[]u8 {
+    return loadInstructions(allocator, git, path) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        else => |e| {
+            err_out.* = instructionsErrorDetail(allocator, git, path, e) catch null;
+            return e;
+        },
+    };
 }
 
 /// Recognize a section-heading line, or null for ordinary content. Accepts a
@@ -391,9 +446,12 @@ const max_commit_log_bytes: usize = 8 * 1024;
 /// instructions file at `instructions_path` (the config value; empty loads none),
 /// whose `# Title` / `# Body` sections route to the title vs the body. One AI
 /// call returns "title\n\n<body>", which is split. Runs off the UI thread.
-/// Caller owns the result.
-pub fn generatePrDoc(allocator: std.mem.Allocator, git: *git_mod.Git, command: []const u8, ctx: DocContext, instructions_path: []const u8) !DocResult {
-    const raw_instr = loadInstructions(allocator, git, instructions_path);
+/// Caller owns the result. On failure `err_out` may receive a short, owned
+/// reason to show: an unusable instructions file (checked before the AI call),
+/// or the first line of the command's stderr when it exits non-zero.
+pub fn generatePrDoc(allocator: std.mem.Allocator, git: *git_mod.Git, command: []const u8, ctx: DocContext, instructions_path: []const u8, err_out: *?[]u8) !DocResult {
+    err_out.* = null;
+    const raw_instr = try loadInstructionsOrExplain(allocator, git, instructions_path, err_out);
     defer if (raw_instr) |r| allocator.free(r);
     const title_instr = if (raw_instr) |r| try composeFieldInstructions(allocator, r, .title) else try allocator.dupe(u8, "");
     defer allocator.free(title_instr);
@@ -405,7 +463,11 @@ pub fn generatePrDoc(allocator: std.mem.Allocator, git: *git_mod.Git, command: [
 
     var res = git.runAiCommand(command, "pr", prompt) catch return GenError.AiCommandFailed;
     defer res.deinit(allocator);
-    if (!res.ok()) return GenError.AiCommandFailed;
+    if (!res.ok()) {
+        // As in `generate`: say *why* the command failed, not just that it did.
+        err_out.* = failureDetail(allocator, res.stderr) catch null;
+        return GenError.AiCommandFailed;
+    }
     const out = std.mem.trim(u8, res.stdout, " \t\r\n");
     if (out.len == 0) return GenError.EmptyResponse;
     return splitTitleBody(allocator, out);
