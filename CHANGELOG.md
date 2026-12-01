@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.71.0] - 2026-12-01
+
 ### Changed
 - The per repo config file moved from `<repo>/.ziggity.ini` to
   `<repo>/.git/ziggity.ini`. If you have one, move it:
