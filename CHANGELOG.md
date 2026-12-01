@@ -28,6 +28,15 @@ Releases before 0.55.0 are listed on the
   now be up to 64 KB, up from 16 KB.
 
 ### Fixed
+- Selecting text with the mouse in a scrolling dialog no longer loses the
+  selection when you scroll. Hold the button and turn the wheel: the selection
+  stays on its text and grows with the view, so you can select more than one
+  screen, and releasing copies all of it, including the lines that scrolled
+  out of sight. This applies to the PR description preview, the operation
+  result, the command log, and the keybindings help. Before, the wheel reset
+  the selection, and a copy could never be longer than what was on screen.
+- In the PR description preview, a selection that included the "From ..." line
+  (or the failure message) could copy garbled text for that line.
 - Switching to another repository inside ziggity (the recent repositories list,
   entering or leaving a submodule) now loads that repository's config. Before,
   the settings of the repository ziggity was started in stayed in effect, its

@@ -2761,6 +2761,13 @@ fn drawHelpPopup(root: vaxis.Window, app: *app_mod.App) void {
     const cur_match_style: vaxis.Style = .{ .fg = .{ .index = 0 }, .bg = .{ .index = ui_theme.active }, .bold = true };
 
     const start = @min(app.help_scroll, max_scroll);
+    {
+        // Every line's text, so a drag-selection survives the wheel (see
+        // drawPrPreviewPopup).
+        var texts: [wrapped.len][]const u8 = undefined;
+        for (wrapped[0..total], texts[0..total]) |wl, *t| t.* = wl.text;
+        app.setDialogBody(0, content_rows, start, texts[0..total]);
+    }
     var row: u16 = 0;
     for (wrapped[start..total], start..) |wl, abs| {
         if (row >= content_rows) break;
@@ -2914,6 +2921,7 @@ fn drawCommandLogPopup(root: vaxis.Window, app: *app_mod.App) void {
     const avail: usize = footer_row; // content rows above the footer
     app.command_log_max_scroll = total -| avail;
     app.command_log_scroll = @min(app.command_log_scroll, app.command_log_max_scroll);
+    app.setDialogBody(0, avail, app.command_log_scroll, vis[0..total]); // see drawPrPreviewPopup
     var idx: usize = app.command_log_scroll;
     var row: u16 = 0;
     while (idx < total and row < footer_row) : (idx += 1) {
@@ -2953,8 +2961,8 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
             // Bound it to the buffer, backing off to a UTF-8 boundary.
             var end: usize = @min(detail.len, 480);
             while (end > 0 and end < detail.len and (detail[end] & 0xC0) == 0x80) end -= 1;
-            var buf: [512]u8 = undefined;
-            const text = std.fmt.bufPrint(&buf, "PR generation failed: {s}", .{detail[0..end]}) catch "PR generation failed.";
+            // App-owned: the wrapped rows are recorded for mouse selection.
+            const text = std.fmt.bufPrint(&app.pr_fail_buf, "PR generation failed: {s}", .{detail[0..end]}) catch "PR generation failed.";
             var segs: [6][]const u8 = undefined;
             const n = wrapText(text, cw, &segs);
             var row: u16 = 0;
@@ -2978,8 +2986,8 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
         hr += 1;
     }
     {
-        var buf: [200]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "From {s}", .{app.pr_doc_subject}) catch "";
+        // App-owned: the row is recorded for mouse selection.
+        const s = std.fmt.bufPrint(&app.pr_from_buf, "From {s}", .{app.pr_doc_subject}) catch "";
         if (hr < footer_row) {
             drawDialogRow(win, app, hr, s, st.muted);
             hr += 1;
@@ -3023,6 +3031,9 @@ fn drawPrPreviewPopup(root: vaxis.Window, app: *app_mod.App) void {
     const avail: usize = footer_row -| hr;
     app.pr_doc_max_scroll = total -| avail;
     app.pr_doc_scroll = @min(app.pr_doc_scroll, app.pr_doc_max_scroll);
+    // Every body line, so a drag-selection survives the wheel and can copy the
+    // lines that scrolled out of view.
+    app.setDialogBody(hr, avail, app.pr_doc_scroll, vis[0..total]);
     var idx: usize = app.pr_doc_scroll;
     var row: u16 = hr;
     while (idx < total and row < footer_row) : (idx += 1) {
@@ -3087,6 +3098,7 @@ fn drawOperationPopup(root: vaxis.Window, app: *app_mod.App) void {
         const avail: usize = footer_row - output_top;
         app.op_max_scroll = vis_n -| avail; // clamp target for the key handler
         var idx: usize = @min(app.op_scroll, app.op_max_scroll);
+        app.setDialogBody(output_top, avail, idx, vis[0..vis_n]); // see drawPrPreviewPopup
         while (idx < vis_n and row < footer_row) : (idx += 1) {
             // The raw output (e.g. gpg's verification block) in the default
             // foreground so it's legible, not the dim muted grey.

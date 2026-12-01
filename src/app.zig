@@ -3904,6 +3904,25 @@ pub const App = struct {
     dialog_origin_y: u16 = 0,
     dialog_rows: [256][]const u8 = @splat(""),
     dialog_row_count: usize = 0,
+    /// Where the dialog being drawn scrolls, recorded by its renderer through
+    /// `setDialogBody`, so a mouse selection can outlive a scroll. Rows before
+    /// `dialog_fixed` stay put (a header); the next `dialog_body_view` rows show
+    /// `dialog_body` from line `dialog_scroll` on. The selection is kept in
+    /// document rows (see `dialogDocRow`), which stay on their text when the
+    /// view moves, and `dialog_body` holds every body line, so the lines that
+    /// scrolled out of view can still be copied. A dialog that registers no body
+    /// (`dialog_body_len == 0`, how every frame starts) has no scrolling
+    /// selection: document rows are its window rows and the wheel clears it.
+    /// App-owned backing for the PR dialog's formatted rows (the "From ..." line
+    /// and the failure text), for the same reason as `confirm_text_buf`: a row
+    /// recorded for selection must outlive the draw call that formatted it.
+    pr_from_buf: [256]u8 = undefined,
+    pr_fail_buf: [512]u8 = undefined,
+    dialog_fixed: usize = 0,
+    dialog_body_view: usize = 0,
+    dialog_scroll: usize = 0,
+    dialog_body: [512][]const u8 = @splat(""),
+    dialog_body_len: usize = 0,
     /// App-owned backing for the confirmation prompt text, so the rendered rows
     /// recorded for mouse selection stay valid after the draw call returns
     /// (a stack buffer would dangle when the selection is copied between frames).
@@ -5941,24 +5960,24 @@ pub const App = struct {
             switch (mouse.type) {
                 .press => switch (mouse.button) {
                     .wheel_up => {
-                        self.clearDialogSelection();
                         // The switcher fits its content, so scrolling the view is
                         // usually a no-op; move the highlighted row instead.
                         if (self.mode == .recent_repos) {
+                            self.clearDialogSelection();
                             self.recent_sel -|= 1;
                             self.recentEnsureVisible();
                             return true;
                         }
-                        return self.dialogScroll(false);
+                        return self.dialogWheel(false, c, rw);
                     },
                     .wheel_down => {
-                        self.clearDialogSelection();
                         if (self.mode == .recent_repos) {
+                            self.clearDialogSelection();
                             if (self.recent_sel + 1 < self.recent_rows.len) self.recent_sel += 1;
                             self.recentEnsureVisible();
                             return true;
                         }
-                        return self.dialogScroll(true);
+                        return self.dialogWheel(true, c, rw);
                     },
                     .left => if (self.dialogPointAt(c, rw)) |pt| {
                         self.dialog_sel_active = true;
@@ -6629,6 +6648,79 @@ pub const App = struct {
         self.dialog_origin_y = origin_y;
         self.dialog_row_count = @min(rows, self.dialog_rows.len);
         for (self.dialog_rows[0..self.dialog_row_count]) |*r| r.* = "";
+        self.dialog_body_len = 0;
+        self.dialog_fixed = 0;
+        self.dialog_body_view = 0;
+        self.dialog_scroll = 0;
+    }
+
+    /// Register the scrolling part of the dialog being drawn (see `dialog_body`):
+    /// `fixed` rows above it do not scroll, it shows `view` rows, and its first
+    /// visible line is `body[scroll]`. Call it after clamping the scroll and
+    /// before drawing the body rows. The lines are borrowed, like the rows
+    /// recorded by `setDialogRow`: they must point into text the App owns.
+    pub fn setDialogBody(self: *App, fixed: usize, view: usize, scroll: usize, body: []const []const u8) void {
+        const n = @min(body.len, self.dialog_body.len);
+        @memcpy(self.dialog_body[0..n], body[0..n]);
+        self.dialog_body_len = n;
+        self.dialog_fixed = fixed;
+        self.dialog_body_view = view;
+        self.dialog_scroll = scroll;
+    }
+
+    /// The document row shown on window row `win_row`. Fixed rows are their own
+    /// document rows; a body row is its line's position in the whole body, so it
+    /// names the same text wherever the view is scrolled.
+    fn dialogDocRow(self: *const App, win_row: usize) usize {
+        if (self.dialog_body_len == 0 or win_row < self.dialog_fixed) return win_row;
+        return win_row + self.dialog_scroll;
+    }
+
+    /// The text of document row `doc` as of the last render: a fixed row as it
+    /// was drawn, or a body line, visible or not.
+    fn dialogDocText(self: *const App, doc: usize) []const u8 {
+        if (self.dialog_body_len == 0 or doc < self.dialog_fixed)
+            return if (doc < self.dialog_row_count) self.dialog_rows[doc] else "";
+        const line = doc - self.dialog_fixed;
+        return if (line < self.dialog_body_len) self.dialog_body[line] else "";
+    }
+
+    /// One past the last document row.
+    fn dialogDocCount(self: *const App) usize {
+        return if (self.dialog_body_len == 0) self.dialog_row_count else self.dialog_fixed + self.dialog_body_len;
+    }
+
+    /// The scroll offset of the open dialog's body, as its renderer will use it.
+    fn dialogScrollPos(self: *const App) usize {
+        return switch (self.mode) {
+            .operation => @min(self.op_scroll, self.op_max_scroll),
+            .help => self.help_scroll,
+            .command_log => self.command_log_scroll,
+            .pr_preview => self.pr_doc_scroll,
+            else => 0,
+        };
+    }
+
+    /// The wheel over a dialog. A drag in progress (the button is held) over a
+    /// dialog with a scrolling body keeps its selection: the anchor stays on its
+    /// text, and the head follows whatever scrolls under the pointer, so the
+    /// selection can grow past one screen. Anywhere else the selection is
+    /// dropped, since the rows it was made on are no longer the rows shown.
+    fn dialogWheel(self: *App, down: bool, col: u16, row: u16) bool {
+        const selecting = self.dialog_sel_active and self.dialog_body_len > 0;
+        if (!selecting) self.clearDialogSelection();
+        const handled = self.dialogScroll(down);
+        if (selecting) {
+            // The renderer records the new offset on the next frame; mirror it
+            // now, so events that arrive before that frame map to the right lines.
+            self.dialog_scroll = self.dialogScrollPos();
+            if (self.dialogPointAt(col, row)) |pt| {
+                self.dialog_sel_head_row = pt.row;
+                self.dialog_sel_head_col = pt.col;
+                if (pt.row != self.dialog_sel_anchor_row or pt.col != self.dialog_sel_anchor_col) self.dialog_sel_dragged = true;
+            }
+        }
+        return handled;
     }
 
     /// Record the text rendered on content row `idx` so it can be selected/copied.
@@ -6657,36 +6749,49 @@ pub const App = struct {
     pub fn dialogRowSelection(self: *const App, win_row: usize) ?struct { lo: u16, hi: u16 } {
         if (!self.dialog_sel_active or !self.dialog_sel_dragged) return null;
         const r = self.dialogSelRange();
-        if (win_row < r.sr or win_row > r.er) return null;
+        const doc = self.dialogDocRow(win_row);
+        if (doc < r.sr or doc > r.er) return null;
         const text = if (win_row < self.dialog_row_count) self.dialog_rows[win_row] else "";
-        const lo = if (win_row == r.sr) r.sc else 0;
-        const hi = if (win_row == r.er) @min(r.ec, text.len) else text.len;
+        const lo = if (doc == r.sr) r.sc else 0;
+        const hi = if (doc == r.er) @min(r.ec, text.len) else text.len;
         return .{ .lo = @intCast(@min(lo, std.math.maxInt(u16))), .hi = @intCast(@min(hi, std.math.maxInt(u16))) };
     }
 
-    /// Map an absolute screen cell to a (row, col) in the dialog grid, clamping
-    /// the column to the row's length. Null if the cell is outside the content.
+    /// Map an absolute screen cell to a (document row, col) in the dialog,
+    /// clamping the column to the row's length. Null if the cell is outside the
+    /// content. Without a scrolling body the document row is the window row.
     fn dialogPointAt(self: *const App, col: u16, row: u16) ?struct { row: usize, col: usize } {
         if (row < self.dialog_origin_y or col < self.dialog_origin_x) return null;
-        const wr: usize = row - self.dialog_origin_y;
+        var wr: usize = row - self.dialog_origin_y;
         if (wr >= self.dialog_row_count) return null;
-        const wc: usize = col - self.dialog_origin_x;
-        return .{ .row = wr, .col = @min(wc, self.dialog_rows[wr].len) };
+        var wc: usize = col - self.dialog_origin_x;
+        if (self.dialog_body_len > 0 and wr >= self.dialog_fixed + self.dialog_body_view) {
+            // Below the scrolling body (the footer): the end of its last visible
+            // row, not the hidden line that would sit there.
+            if (self.dialog_body_view == 0) return null;
+            wr = self.dialog_fixed + self.dialog_body_view - 1;
+            wc = std.math.maxInt(usize);
+        }
+        const doc = self.dialogDocRow(wr);
+        return .{ .row = doc, .col = @min(wc, self.dialogDocText(doc).len) };
     }
 
     /// Copy the current dialog selection to the system clipboard, joining
-    /// rendered rows with newlines (partial on the first/last row).
+    /// rendered rows with newlines (partial on the first/last row). The rows are
+    /// document rows, so a selection grown by scrolling includes the lines that
+    /// are no longer on screen.
     fn copyDialogSelection(self: *App) !void {
         const r = self.dialogSelRange();
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
-        var wr = r.sr;
-        while (wr <= r.er and wr < self.dialog_row_count) : (wr += 1) {
-            const text = self.dialog_rows[wr];
-            const lo = @min(if (wr == r.sr) r.sc else 0, text.len);
-            const hi = @min(if (wr == r.er) r.ec else text.len, text.len);
+        const count = self.dialogDocCount();
+        var doc = r.sr;
+        while (doc <= r.er and doc < count) : (doc += 1) {
+            const text = self.dialogDocText(doc);
+            const lo = @min(if (doc == r.sr) r.sc else 0, text.len);
+            const hi = @min(if (doc == r.er) r.ec else text.len, text.len);
             if (hi > lo) try buf.appendSlice(self.allocator, text[lo..hi]);
-            if (wr != r.er) try buf.append(self.allocator, '\n');
+            if (doc != r.er) try buf.append(self.allocator, '\n');
         }
         if (buf.items.len == 0) {
             buf.deinit(self.allocator);
@@ -18803,6 +18908,101 @@ test "dialog text is mouse-selectable and copies to the clipboard" {
     _ = try app.handleMouse(.{ .col = 4, .row = 3, .button = .left, .mods = .{}, .type = .release });
     try std.testing.expect(!app.dialog_sel_active);
     try std.testing.expectEqualStrings("world\nsecond", app.clipboard_request.?);
+}
+
+/// Stand in for a render of a dialog with one fixed header row, a body shown
+/// three rows at a time from `scroll`, and a footer row, at origin (2,3).
+fn testRenderScrollingDialog(app: *App, body: []const []const u8, scroll: usize) void {
+    app.beginDialogGrid(2, 3, 5);
+    app.setDialogRow(0, "Header");
+    app.setDialogBody(1, 3, scroll, body);
+    for (0..3) |i| {
+        if (scroll + i < body.len) app.setDialogRow(1 + i, body[scroll + i]);
+    }
+}
+
+test "a dialog drag-selection survives the wheel and copies the lines scrolled out of view" {
+    const allocator = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer deinitTestApp(&app);
+
+    const body = [_][]const u8{ "line zero", "line one", "line two", "line three", "line four", "line five" };
+    app.mode = .pr_preview;
+    app.pr_doc_scroll = 0;
+    app.pr_doc_max_scroll = body.len - 3;
+    testRenderScrollingDialog(&app, &body, 0);
+
+    // Press on "zero" (first body row, col 5) and drag down to "line two", col 4.
+    _ = try app.handleMouse(.{ .col = 2 + 5, .row = 3 + 1, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 3, .button = .left, .mods = .{}, .type = .drag });
+
+    // Wheel down with the button still held: the view moves three lines, the
+    // selection stays, and its head follows the line now under the pointer.
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 3, .button = .wheel_down, .mods = .{}, .type = .press });
+    try std.testing.expectEqual(@as(usize, 3), app.pr_doc_scroll);
+    try std.testing.expect(app.dialog_sel_active and app.dialog_sel_dragged);
+
+    // The next frame highlights the selection on the text it belongs to: "line
+    // three" (now the first body row) whole, "line five" up to the pointer.
+    testRenderScrollingDialog(&app, &body, app.pr_doc_scroll);
+    const first = app.dialogRowSelection(1).?;
+    try std.testing.expectEqual(@as(u16, 0), first.lo);
+    try std.testing.expectEqual(@as(u16, "line three".len), first.hi);
+    try std.testing.expectEqual(@as(u16, 4), app.dialogRowSelection(3).?.hi);
+    try std.testing.expect(app.dialogRowSelection(0) == null); // the header is outside it
+
+    // Release copies everything from the anchor on, including the three lines
+    // that are no longer on screen.
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 3, .button = .left, .mods = .{}, .type = .release });
+    try std.testing.expect(!app.dialog_sel_active);
+    try std.testing.expectEqualStrings("zero\nline one\nline two\nline three\nline four\nline", app.clipboard_request.?);
+
+    // Scrolling back up while dragging shrinks it again, and a drag that arrives
+    // before the next frame already maps to the scrolled lines.
+    _ = try app.handleMouse(.{ .col = 2 + 0, .row = 3 + 1, .button = .left, .mods = .{}, .type = .press }); // "line three", col 0
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 1, .button = .wheel_up, .mods = .{}, .type = .press });
+    try std.testing.expectEqual(@as(usize, 0), app.pr_doc_scroll);
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 2, .button = .left, .mods = .{}, .type = .drag }); // "line one", col 4
+    _ = try app.handleMouse(.{ .col = 2 + 4, .row = 3 + 2, .button = .left, .mods = .{}, .type = .release });
+    try std.testing.expectEqualStrings(" one\nline two\n", app.clipboard_request.?);
+
+    // A selection begun on the fixed header takes the body from its first line,
+    // and the footer row counts as the end of the last visible line.
+    testRenderScrollingDialog(&app, &body, 0);
+    _ = try app.handleMouse(.{ .col = 2 + 0, .row = 3 + 0, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 0, .row = 3 + 0, .button = .wheel_down, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 2 + 1, .row = 3 + 4, .button = .left, .mods = .{}, .type = .drag }); // the footer row
+    _ = try app.handleMouse(.{ .col = 2 + 1, .row = 3 + 4, .button = .left, .mods = .{}, .type = .release });
+    try std.testing.expectEqualStrings("Header\nline zero\nline one\nline two\nline three\nline four\nline five", app.clipboard_request.?);
+}
+
+test "the wheel still clears a selection when no drag is in progress or the dialog has no scrolling body" {
+    const allocator = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(allocator, &no_files);
+    defer deinitTestApp(&app);
+
+    // A dialog that registers no body: its rows are only what is on screen, so a
+    // scroll would leave the selection on the wrong text.
+    app.mode = .operation;
+    app.beginDialogGrid(2, 3, 3);
+    app.setDialogRow(0, "hello world");
+    app.setDialogRow(1, "second line");
+    _ = try app.handleMouse(.{ .col = 2, .row = 3, .button = .left, .mods = .{}, .type = .press });
+    _ = try app.handleMouse(.{ .col = 7, .row = 4, .button = .left, .mods = .{}, .type = .drag });
+    _ = try app.handleMouse(.{ .col = 7, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press });
+    try std.testing.expect(!app.dialog_sel_active);
+
+    // With a body but no button held, the wheel only scrolls.
+    const body = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
+    app.mode = .pr_preview;
+    app.pr_doc_scroll = 0;
+    app.pr_doc_max_scroll = 3;
+    testRenderScrollingDialog(&app, &body, 0);
+    _ = try app.handleMouse(.{ .col = 3, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press });
+    try std.testing.expectEqual(@as(usize, 3), app.pr_doc_scroll);
+    try std.testing.expect(!app.dialog_sel_active and !app.dialog_sel_dragged);
 }
 
 test "footer message (the log line) is mouse-selectable and copies" {
