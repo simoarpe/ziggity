@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-12-02
+
 ### Fixed
 - Moving through a list no longer does word highlighting work for every line
   of the preview that opens in the main panel. Each time the selection moved,
