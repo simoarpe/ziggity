@@ -48,30 +48,22 @@ const min_similarity = 0.25;
 pub fn build(gpa: std.mem.Allocator, text: []const u8) ![]Emph {
     var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(gpa);
+    try lines.ensureTotalCapacity(gpa, std.mem.count(u8, text, "\n") + 1);
     var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| try lines.append(gpa, line);
+    while (it.next()) |line| lines.appendAssumeCapacity(line);
 
     const out = try gpa.alloc(Emph, lines.items.len);
     for (out) |*e| e.* = .{};
     errdefer free(gpa, out);
 
-    // Plain (ANSI-stripped, tab-expanded, marker-dropped) content per line, plus
-    // its polarity. Built once so pairing and refinement share it.
-    const plains = try gpa.alloc([]u8, lines.items.len);
+    // Each line's polarity, read off its first visible bytes without copying
+    // it. Most of what the main panel shows has no changed lines at all (a
+    // branch log, a status page) or changes in a small part of it, and this
+    // runs on the UI thread every time the panel gets a new text: a line that
+    // is not part of a changed pair must cost a glance, not an allocation.
     const kinds = try gpa.alloc(Kind, lines.items.len);
-    defer {
-        for (plains) |p| gpa.free(p);
-        gpa.free(plains);
-        gpa.free(kinds);
-    }
-    for (lines.items, 0..) |line, i| {
-        const stripped = try stripAnsi(gpa, line);
-        defer gpa.free(stripped);
-        kinds[i] = classify(stripped);
-        // Drop the leading marker for -/+ lines; keep the rest for context.
-        const body = if (kinds[i] == .other) stripped else stripped[1..];
-        plains[i] = try expandTabs(gpa, body);
-    }
+    defer gpa.free(kinds);
+    for (lines.items, kinds) |line, *kind| kind.* = classifyLine(line);
 
     // Pair each run of removed lines with the run of added lines that follows,
     // by position, and refine the overlap.
@@ -91,10 +83,23 @@ pub fn build(gpa: std.mem.Allocator, text: []const u8) ![]Emph {
         while (k < r and k < a) : (k += 1) {
             out[rs + k].added = false;
             out[as + k].added = true;
-            refinePair(gpa, plains[rs + k], plains[as + k], &out[rs + k].spans, &out[as + k].spans);
+            const old = try plainContent(gpa, lines.items[rs + k]);
+            defer gpa.free(old);
+            const new = try plainContent(gpa, lines.items[as + k]);
+            defer gpa.free(new);
+            refinePair(gpa, old, new, &out[rs + k].spans, &out[as + k].spans);
         }
     }
     return out;
+}
+
+/// The content of a removed or added line as the renderer lays it out: ANSI
+/// stripped, the leading `-`/`+` marker dropped, tabs expanded. Only for lines
+/// `classifyLine` calls removed or added, which have that marker.
+fn plainContent(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
+    const stripped = try stripAnsi(gpa, line);
+    defer gpa.free(stripped);
+    return expandTabs(gpa, stripped[1..]);
 }
 
 pub fn free(gpa: std.mem.Allocator, lines: []Emph) void {
@@ -256,30 +261,45 @@ fn spansFromChanged(gpa: std.mem.Allocator, toks: []const Tok, changed: []const 
 /// Remove ANSI escape sequences (git colours) and carriage returns.
 fn stripAnsi(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
     var out = try gpa.alloc(u8, line.len);
+    errdefer gpa.free(out); // the shrink below can fail, and then `out` is still ours
     var n: usize = 0;
-    var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
-        if (c == 0x1b) {
-            if (i + 1 < line.len and line[i + 1] == '[') {
-                var j = i + 2;
-                while (j < line.len and !(line[j] >= 0x40 and line[j] <= 0x7e)) j += 1;
-                i = if (j < line.len) j + 1 else line.len;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if (c == '\r') {
-            i += 1;
-            continue;
-        }
+    var visible: Visible = .{ .line = line };
+    while (visible.next()) |c| {
         out[n] = c;
         n += 1;
-        i += 1;
     }
     return gpa.realloc(out, n);
 }
+
+/// The bytes of a line that end up on screen, in order: everything except ANSI
+/// escape sequences and carriage returns. One definition, shared by
+/// `stripAnsi` (which copies them) and `classifyLine` (which only looks at the
+/// first few), so the two cannot come to disagree about what a line holds.
+const Visible = struct {
+    line: []const u8,
+    i: usize = 0,
+
+    fn next(self: *Visible) ?u8 {
+        const line = self.line;
+        while (self.i < line.len) {
+            const c = line[self.i];
+            if (c == 0x1b) {
+                if (self.i + 1 < line.len and line[self.i + 1] == '[') {
+                    var j = self.i + 2;
+                    while (j < line.len and !(line[j] >= 0x40 and line[j] <= 0x7e)) j += 1;
+                    self.i = if (j < line.len) j + 1 else line.len;
+                } else {
+                    self.i += 1;
+                }
+                continue;
+            }
+            self.i += 1;
+            if (c == '\r') continue;
+            return c;
+        }
+        return null;
+    }
+};
 
 /// Expand each tab to `tab_width` spaces, matching printAnsi, so column offsets
 /// line up with the rendered cells.
@@ -304,6 +324,16 @@ fn classify(stripped: []const u8) Kind {
     if (std.mem.startsWith(u8, stripped, "-") and !std.mem.startsWith(u8, stripped, "---")) return .removed;
     if (std.mem.startsWith(u8, stripped, "+") and !std.mem.startsWith(u8, stripped, "+++")) return .added;
     return .other;
+}
+
+/// `classify` for a raw line (ANSI and all), from its first three visible
+/// bytes: those are all `classify` reads, so nothing has to be copied.
+fn classifyLine(line: []const u8) Kind {
+    var head: [3]u8 = undefined;
+    var n: usize = 0;
+    var visible: Visible = .{ .line = line };
+    while (n < head.len) : (n += 1) head[n] = visible.next() orelse break;
+    return classify(head[0..n]);
 }
 
 const testing = std.testing;
@@ -413,6 +443,109 @@ test "build pairs a -/+ block and offsets spans by the marker" {
     // "30" is at content col 16 -> visual col 17 (after the '-' marker).
     try testing.expectEqual(@as(u16, 17), lines[1].spans[0].start);
     try testing.expectEqual(@as(u16, 19), lines[1].spans[0].end);
+}
+
+test "classifyLine reads a raw line the way classify reads the stripped one" {
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "",                                        "-a",                   "+a",
+        "---",                                     "+++",                  "--",
+        "++",                                      "---x",                 " -a",
+        "\x1b[31m-removed\x1b[m",                  "\x1b[32m+added\x1b[m", "\x1b[1m--- a/file\x1b[m",
+        "\x1b[1m+++ b/file\x1b[m",                 "\r-a",                 "-\r--",
+        "\x1b-a",                                  "\x1b[",                "\x1b[31",
+        "\x1b[31m",                                "-\x1b[m-\x1b[m-",      "+\x1b[m+\x1b[m+x",
+        "| * commit 1a2b3c",                       "* commit 1a2b3c",      "\x1b[33m|\x1b[m     - a bullet in a commit message",
+        "\x1b[31m-\x1b[m\x1b[31m\tindented\x1b[m", "@@ -1,2 +1,2 @@",      "\x1b",
+    };
+    for (cases) |line| {
+        const stripped = try stripAnsi(a, line);
+        defer a.free(stripped);
+        try testing.expectEqual(classify(stripped), classifyLine(line));
+    }
+}
+
+/// A log like the one the Branches panel previews: coloured, graph-prefixed,
+/// `commits` commits long, and without a single changed line.
+fn testLogText(a: std.mem.Allocator, commits: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    for (0..commits) |n| {
+        var line_buf: [96]u8 = undefined;
+        try buf.appendSlice(a, try std.fmt.bufPrint(&line_buf, "\x1b[31m*\x1b[m \x1b[33mcommit {x:0>7}\x1b[m\n", .{n}));
+        try buf.appendSlice(a, "\x1b[31m|\x1b[m Author: someone <s@example.com>\n\x1b[31m|\x1b[m Date:   2 days ago\n\x1b[31m|\x1b[m\n");
+        try buf.appendSlice(a, "\x1b[31m|\x1b[m     Fix the thing\n\x1b[31m|\x1b[m\n\x1b[31m|\x1b[m     - one bullet\n\x1b[31m|\x1b[m     + another\n\x1b[31m|\x1b[m\n");
+    }
+    return buf.toOwnedSlice(a);
+}
+
+/// How many allocations `build` makes for `text`.
+fn testBuildAllocations(text: []const u8) !usize {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const lines = try build(counting.allocator(), text);
+    free(counting.allocator(), lines);
+    return counting.allocations;
+}
+
+test "build does not allocate per line: a text with no changed lines costs the same at any length" {
+    const a = testing.allocator;
+    const short = try testLogText(a, 3);
+    defer a.free(short);
+    const long = try testLogText(a, 600); // about what the branch preview loads
+    defer a.free(long);
+
+    // The preview of every branch you scroll past goes through `build` on the
+    // UI thread. Its cost in allocations must not grow with the text, or a
+    // long log makes each key press slower.
+    const few = try testBuildAllocations(short);
+    try testing.expectEqual(few, try testBuildAllocations(long));
+    try testing.expect(few <= 4);
+
+    // And nothing in a log is marked.
+    const lines = try build(a, long);
+    defer free(a, lines);
+    for (lines) |e| try testing.expectEqual(@as(usize, 0), e.spans.len);
+}
+
+test "build pays only for the changed pairs, not for the lines around them" {
+    const a = testing.allocator;
+    const pair = "-const timeout = 30;\n+const timeout = 45;\n";
+    var small: std.ArrayList(u8) = .empty;
+    defer small.deinit(a);
+    var large: std.ArrayList(u8) = .empty;
+    defer large.deinit(a);
+    for (0..5) |_| try small.appendSlice(a, " an unchanged line\n");
+    try small.appendSlice(a, pair);
+    for (0..4000) |_| try large.appendSlice(a, " an unchanged line\n");
+    try large.appendSlice(a, pair);
+
+    try testing.expectEqual(try testBuildAllocations(small.items), try testBuildAllocations(large.items));
+
+    // The pair is still found and refined, wherever it sits.
+    const lines = try build(a, large.items);
+    defer free(a, lines);
+    try testing.expectEqual(@as(usize, 1), lines[4000].spans.len);
+    try testing.expectEqual(@as(usize, 1), lines[4001].spans.len);
+    try testing.expect(!lines[4000].added);
+    try testing.expect(lines[4001].added);
+    try testing.expectEqual(@as(u16, 17), lines[4000].spans[0].start);
+}
+
+test "build leaks nothing when an allocation fails part way" {
+    const text = " ctx\n-const a = 1;\n-const\tb = 2;\n+const a = 3;\n+const\tb = 4;\n ctx\n";
+    // Refuse each allocation in turn. Refining a pair is best effort, so a
+    // refusal there is absorbed and `build` still succeeds; elsewhere it is
+    // reported. Either way nothing may be left behind (the testing allocator
+    // under the failing one fails this test on a leak).
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        if (build(failing.allocator(), text)) |lines| {
+            free(failing.allocator(), lines);
+            if (!failing.has_induced_failure) break; // every allocation has had its turn
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(fail_index > 10);
 }
 
 test "refinePair counts a multibyte char as one column, not its bytes" {

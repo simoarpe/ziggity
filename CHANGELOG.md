@@ -16,6 +16,15 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- Moving through a list no longer does word highlighting work for every line
+  of the preview that opens in the main panel. Each time the selection moved,
+  ziggity copied every line of the new preview to look for changed words, even
+  in a branch log, which has none. Now only removed and added lines are
+  examined. On a large repository, scrolling the branch list takes less than
+  half the CPU it did, and a debug build, which pays heavily for each of those
+  copies, no longer falls seconds behind the keyboard there.
+
 ## [0.72.0] - 2026-12-01
 
 ### Changed
