@@ -16,6 +16,32 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- Staging or discarding a hunk or a line no longer waits for a full
+  `git status` every time. On a large repository that status takes around half
+  a second, most of it spent looking for untracked files, and the staging view
+  ran it before it would take the next key. Pressing `space` or `d` several
+  times in a row fell seconds behind. ziggity now asks git about the one file
+  you changed, which takes a fraction of that, and runs the full status in the
+  background. On a repository of 64,000 files, staging 20 hunks in a row went
+  from 12 seconds to under 2.
+- Discarding one file after another (`d`, `enter`, `d`, `enter`) now discards
+  each of them. The list kept showing the discarded file until the background
+  status came back, so a quick second discard landed on the same file again
+  and did nothing. On a large repository only the first of several took
+  effect. A range or folder discard updates the list at once too.
+- When a stash, a commit, a checkout or another background operation finishes,
+  the files already in the Files panel now show their new state right away.
+  The panel used to keep the old list until a full `git status` came back,
+  around half a second later on a large repository, while the status line
+  already reported the operation done. Popping or applying a stash puts its
+  files on the list the same way.
+- Discarding a hunk in the side-by-side review now updates the file's row in
+  the Files panel right away when the review was opened from the staging view.
+  Before, the row stayed as it was until the next refresh. Opened from the
+  Files panel, the review no longer reloads branches, commits, and tags after
+  a discard, which only changes one file.
+
 ## [0.73.0] - 2026-12-02
 
 ### Fixed

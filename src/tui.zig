@@ -398,12 +398,18 @@ const MutationRun = struct {
     root: []u8,
     git_dir: []const u8,
     environ: *std.process.Environ.Map,
+    untracked: git_mod.Git.UntrackedFiles = .all,
     mutation: app_mod.Mutation,
     result: ?git_mod.ExecResult = null,
+    /// The file list's rows to re-read once the mutation's command is done, so
+    /// the list is right when the operation ends (see `ListedStatus`).
+    listed: ?app_mod.ListedStatus = null,
 };
 
 fn mutationWorker(mr: *MutationRun) void {
+    if (mr.listed) |*listed| listed.prepare(async_allocator, mr.io, mr.environ, mr.root, mr.git_dir, mr.mutation);
     mr.result = mr.mutation.run(async_allocator, mr.io, mr.environ, mr.root, mr.git_dir) catch null;
+    if (mr.listed) |*listed| listed.load(async_allocator, mr.io, mr.environ, mr.root, mr.git_dir, mr.untracked);
     _ = mr.loop.tryPostEvent(.mutation_done) catch false;
 }
 
@@ -755,6 +761,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     defer if (mutation_future) |*f| {
         f.await(io);
         if (mutation_run.result) |*r| r.deinit(async_allocator);
+        if (mutation_run.listed) |*l| l.deinit(async_allocator);
         // The mutation payload is page-allocated (see `requestMutation`); free it
         // with the page allocator, not the worker's smp allocator.
         mutation_run.mutation.deinit(std.heap.page_allocator);
@@ -902,6 +909,11 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 if (mutation_future) |*f| {
                     f.await(io);
                     mutation_future = null;
+                    if (mutation_run.listed) |*listed| {
+                        app.applyListedStatus(listed);
+                        listed.deinit(async_allocator);
+                        mutation_run.listed = null;
+                    }
                     try app.completeMutation(mutation_run.mutation, mutation_run.result, async_allocator);
                     mutation_run.result = null;
                 }
@@ -1207,8 +1219,20 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
         // input gate keeps another mutation from being requested meanwhile.
         if (mutation_future == null) {
             if (app.takeMutation()) |mutation| {
-                mutation_run = .{ .io = io, .loop = &loop, .root = app.git.root, .git_dir = app.git.git_dir, .environ = app.git.environ, .mutation = mutation, .result = null };
+                mutation_run = .{
+                    .io = io,
+                    .loop = &loop,
+                    .root = app.git.root,
+                    .git_dir = app.git.git_dir,
+                    .environ = app.git.environ,
+                    .untracked = app.git.untracked_files,
+                    .mutation = mutation,
+                    .result = null,
+                    .listed = app.takeListedPaths(mutation, async_allocator),
+                };
                 mutation_future = io.concurrent(mutationWorker, .{&mutation_run}) catch blk: {
+                    if (mutation_run.listed) |*l| l.deinit(async_allocator);
+                    mutation_run.listed = null;
                     try app.completeMutation(mutation, null, async_allocator);
                     break :blk null;
                 };

@@ -1423,6 +1423,66 @@ pub const WorktreeSnapshot = struct {
     }
 };
 
+/// The file list's own rows, re-read by a mutation's worker as soon as its git
+/// command has finished (see `App.takeListedPaths`). Whatever the mutation did
+/// to the files already listed then shows as the operation ends: a stash or a
+/// commit takes them off the list, a reset changes their state. Waiting for the
+/// full `git status` instead leaves the list out of step with the "done"
+/// message for as long as that status takes, half a second or more on a large
+/// repository. Limited to the listed paths the status is cheap, and it runs off
+/// the UI thread like the mutation itself.
+pub const ListedStatus = struct {
+    /// The paths asked about, owned by the worker's allocator.
+    paths: [][]const u8,
+    /// The limited status' porcelain output: null until `load` ran, or if it failed.
+    porcelain: ?[]u8 = null,
+
+    /// Worker-thread step, run before the mutation. Applying or popping a stash
+    /// brings back files the list does not hold yet, so ask git which ones
+    /// while the stash is still there, and re-read those as well. Left out when
+    /// that makes too many paths for one limited status.
+    pub fn prepare(self: *ListedStatus, gpa: std.mem.Allocator, io: std.Io, environ: *std.process.Environ.Map, root: []u8, git_dir: []const u8, mutation: Mutation) void {
+        const index = switch (mutation) {
+            .stash_apply, .stash_pop => |i| i,
+            else => return,
+        };
+        // A throwaway Git bound to the worker's allocator. These are reads, so
+        // its command log stays empty (see `WorktreeSnapshot.load`).
+        var wgit = git_mod.Git{ .allocator = gpa, .io = io, .environ = environ, .root = root, .git_dir = @constCast(git_dir) };
+        const names = wgit.stashPaths(index) catch return;
+        defer gpa.free(names);
+        var taken: usize = 0;
+        defer for (names[taken..]) |name| gpa.free(name);
+        if (self.paths.len + names.len > git_mod.Git.max_status_paths) return;
+        const grown = gpa.realloc(self.paths, self.paths.len + names.len) catch return;
+        @memcpy(grown[grown.len - names.len ..], names);
+        self.paths = grown;
+        taken = names.len;
+    }
+
+    /// Worker-thread step, run after the mutation's own git command.
+    pub fn load(self: *ListedStatus, gpa: std.mem.Allocator, io: std.Io, environ: *std.process.Environ.Map, root: []u8, git_dir: []const u8, untracked: git_mod.Git.UntrackedFiles) void {
+        // With no path the status would not be limited at all.
+        if (self.paths.len == 0) return;
+        var wgit = git_mod.Git{
+            .allocator = gpa,
+            .io = io,
+            .environ = environ,
+            .root = root,
+            .git_dir = @constCast(git_dir),
+            .untracked_files = untracked,
+        };
+        self.porcelain = wgit.statusPorcelainFor(self.paths) catch null;
+    }
+
+    pub fn deinit(self: *ListedStatus, gpa: std.mem.Allocator) void {
+        for (self.paths) |p| gpa.free(p);
+        gpa.free(self.paths);
+        if (self.porcelain) |p| gpa.free(p);
+        self.* = undefined;
+    }
+};
+
 /// One background fetch of the repo's open/merged pull (GitHub) or merge
 /// (GitLab) requests, run off the UI loop. It shells out to the host's own CLI
 /// (`gh` / `glab`), which already carry the user's auth, so ziggity never
@@ -4933,12 +4993,49 @@ pub const App = struct {
         if (self.git.log_order == .topo) self.commit_graph_requested = true;
     }
 
-    /// Fast, scoped reload of just the working tree (status + file list), the
-    /// Files-scope refresh. Used after stage/unstage/discard/resolve,
-    /// which change only the working tree — reloading the whole repo (branches,
-    /// 100 commits, reflog, tags, …) on every such keypress is what made staging
-    /// slow and clunky. Keeps the cursor on the same file.
+    /// Reload the working tree's file list on the UI thread, with a full
+    /// `git status`. On a large repository that status takes long enough to feel
+    /// (most of it the walk for untracked files), so an action that changed only
+    /// a few known files uses `refreshFilePaths` instead, and one that may have
+    /// changed anything uses `refreshViews`, which runs it off the UI thread.
+    /// Keeps the cursor on the same file.
     pub fn refreshFiles(self: *App) !void {
+        return self.reloadFileRows(.all);
+    }
+
+    /// Reload just these paths' rows of the file list, right after an action
+    /// that changed only them: a hunk staged or discarded, a file discarded. A
+    /// status limited to a few paths skips the walk of the whole working tree,
+    /// so the list is right again before the next key arrives instead of half a
+    /// second later on a large repository. Pressing an action key several times
+    /// in a row then acts on the list as it is, not as it was.
+    ///
+    /// The full reload always follows off the UI thread. It settles what this
+    /// narrow look cannot see (a rename pairing with a file outside `paths`, a
+    /// change made by another program), and it replaces any reload that was
+    /// already running, whose result predates this action.
+    pub fn refreshFilePaths(self: *App, paths: []const []const u8) !void {
+        self.refresh_generation +%= 1;
+        self.requestWorktreeRefresh();
+        if (paths.len == 0 or paths.len > git_mod.Git.max_status_paths) return;
+        return self.reloadFileRows(.{ .paths = paths });
+    }
+
+    /// Where `reloadFileRows` gets its rows.
+    const FileRowSource = union(enum) {
+        /// The whole list, from a full `git status`.
+        all,
+        /// The rows for these paths, from a `git status` limited to them.
+        paths: []const []const u8,
+        /// The rows for these paths, from the output of a status a worker
+        /// already ran for exactly them (see `ListedStatus`).
+        fetched: struct { paths: []const []const u8, porcelain: []const u8 },
+    };
+
+    /// The shared body of `refreshFiles`, `refreshFilePaths` and
+    /// `applyListedStatus`: replace the rows, then put the selection, the tree
+    /// and the preview back in step with the list.
+    fn reloadFileRows(self: *App, source: FileRowSource) !void {
         const selected_path = if (self.selectedFile()) |file| try self.allocator.dupe(u8, file.path) else null;
         defer if (selected_path) |p| self.allocator.free(p);
         const selected_prev = if (self.selectedFile()) |file|
@@ -4951,12 +5048,18 @@ pub const App = struct {
         defer if (tree_path) |p| self.allocator.free(p);
 
         const prev_conflicts = self.conflictFileCount();
-        var files = try self.git.loadFiles();
-        errdefer model.deinitFileStatuses(self.allocator, files);
-        self.data.replaceFiles(self.allocator, files);
-        files = &.{};
+        switch (source) {
+            .all => {
+                var files = try self.git.loadFiles();
+                errdefer model.deinitFileStatuses(self.allocator, files);
+                self.data.replaceFiles(self.allocator, files);
+                files = &.{};
+                self.data.state = self.git.detectState();
+            },
+            .paths => |paths| try self.replaceFileRows(paths),
+            .fetched => |f| try self.mergeFileRows(f.paths, try git_mod.parseStatus(self.allocator, f.porcelain)),
+        }
         self.applyFileSort();
-        self.data.state = self.git.detectState();
         // This file list is newer than any in-flight background snapshot.
         self.refresh_generation +%= 1;
         // Only working-tree file diffs can have changed.
@@ -4972,6 +5075,114 @@ pub const App = struct {
                 try self.setMessage("preview failed: {s}", .{@errorName(err)});
             };
         }
+    }
+
+    /// Swap the file list rows that belong to `paths` for what `git status`
+    /// reports for those paths now, leaving every other row as it is. `paths`
+    /// may point into the rows themselves (a selected file's path): it is not
+    /// read once a row has been freed.
+    fn replaceFileRows(self: *App, paths: []const []const u8) !void {
+        // A renamed file is one row holding two paths, and git pairs them into
+        // that row only when asked about both. Asked about one alone it would
+        // report an added (or deleted) file, and the row would lose its other
+        // half until the full reload.
+        var query: std.ArrayList([]const u8) = .empty;
+        defer query.deinit(self.allocator);
+        try query.appendSlice(self.allocator, paths);
+        for (self.data.files) |file| {
+            const prev = file.previous_path orelse continue;
+            const has_path = pathListed(paths, file.path);
+            const has_prev = pathListed(paths, prev);
+            if (has_path and !has_prev) try query.append(self.allocator, prev);
+            if (has_prev and !has_path) try query.append(self.allocator, file.path);
+        }
+        return self.mergeFileRows(query.items, try self.git.loadFilesFor(query.items));
+    }
+
+    /// Put `fresh`, the rows `git status` reported for `query`, in place of the
+    /// rows the list holds for those paths. Takes `fresh`. `query` may point
+    /// into the rows being replaced.
+    fn mergeFileRows(self: *App, query: []const []const u8, fresh: []model.FileStatus) !void {
+        errdefer model.deinitFileStatuses(self.allocator, fresh);
+        const drop = try self.allocator.alloc(bool, self.data.files.len);
+        defer self.allocator.free(drop);
+        var kept: usize = 0;
+        for (self.data.files, drop) |file, *d| {
+            d.* = pathListed(query, file.path);
+            if (!d.*) kept += 1;
+        }
+        const merged = try self.allocator.alloc(model.FileStatus, kept + fresh.len);
+
+        // Nothing below can fail, so the rows move without a half-built list.
+        var n: usize = 0;
+        for (self.data.files, drop) |*file, d| {
+            if (d) {
+                file.deinit(self.allocator);
+            } else {
+                merged[n] = file.*;
+                n += 1;
+            }
+        }
+        @memcpy(merged[n..], fresh);
+        self.allocator.free(fresh);
+        self.allocator.free(self.data.files);
+        self.data.files = merged;
+        // Back to the base path order `parseStatus` gives a full list (see
+        // `applyFileSort`, which the caller runs next).
+        model.sortFiles(self.data.files, .name);
+    }
+
+    /// TUI loop hook, called as a mutation goes to its worker: the listed paths
+    /// for the worker to re-read behind it (see `ListedStatus`), owned by `gpa`.
+    /// Null when the mutation does not refresh the file list, when the list is
+    /// too long for one limited status, when it is empty (unless the mutation
+    /// brings files of its own, see `ListedStatus.prepare`), and for the Files
+    /// panel's stage and unstage batch, whose rows already changed when the key
+    /// was pressed.
+    pub fn takeListedPaths(self: *const App, mutation: Mutation, gpa: std.mem.Allocator) ?ListedStatus {
+        if (!self.mutation_refresh.contains(.files)) return null;
+        const brings_files = switch (std.meta.activeTag(mutation)) {
+            .stage_batch => return null,
+            .stash_apply, .stash_pop => true,
+            else => false,
+        };
+        // Both paths of a renamed file, so git pairs them again.
+        var count: usize = 0;
+        for (self.data.files) |file| count += if (file.previous_path == null) 1 else 2;
+        if (count > git_mod.Git.max_status_paths) return null;
+        if (count == 0 and !brings_files) return null;
+
+        const paths = gpa.alloc([]const u8, count) catch return null;
+        var n: usize = 0;
+        for (self.data.files) |file| {
+            for ([_]?[]const u8{ file.path, file.previous_path }) |maybe| {
+                const path = maybe orelse continue;
+                paths[n] = gpa.dupe(u8, path) catch {
+                    for (paths[0..n]) |p| gpa.free(p);
+                    gpa.free(paths);
+                    return null;
+                };
+                n += 1;
+            }
+        }
+        return .{ .paths = paths };
+    }
+
+    /// TUI loop hook: a mutation's worker re-read the listed rows (see
+    /// `ListedStatus`); put them in the list. Skipped while a stage or unstage
+    /// toggle waits to be flushed: its row shows the state the user asked for,
+    /// which git does not have yet.
+    pub fn applyListedStatus(self: *App, listed: *const ListedStatus) void {
+        const porcelain = listed.porcelain orelse return;
+        if (self.stage_pending.count() > 0 or self.stage_all_pending != null) return;
+        self.reloadFileRows(.{ .fetched = .{ .paths = listed.paths, .porcelain = porcelain } }) catch {};
+    }
+
+    fn pathListed(paths: []const []const u8, path: []const u8) bool {
+        for (paths) |p| {
+            if (std.mem.eql(u8, p, path)) return true;
+        }
+        return false;
     }
 
     /// Per-view refresh. The fast Files view (and its derived
@@ -9674,6 +9885,8 @@ pub const App = struct {
         }
 
         if (self.staging_active) {
+            // The Files panel sits under the review: keep the file's row in step.
+            self.refreshFilePaths(&.{self.staging_path}) catch {};
             // Reload the active side in place; stay in the review unless it empties.
             staging_mod.loadStaging(self, true) catch {};
             // Rebuild the whole-file view from the updated side so it keeps showing
@@ -9711,7 +9924,11 @@ pub const App = struct {
                     self.review_whole_diff = whole;
                 } else self.clearReviewWholeFile();
             }
-            self.refreshViews(Refresh.all);
+            // A hunk discard changes this one file and no history, so reload
+            // its row now rather than every panel.
+            if (self.selectedFile()) |file| {
+                self.refreshFilePaths(&.{file.path}) catch {};
+            } else self.refreshViews(Refresh.files);
             try self.updatePreview();
             const left = self.reviewHunkLines().len;
             if (left == 0) {
@@ -12319,7 +12536,7 @@ pub const App = struct {
                     const n = files.items.len;
                     const res = try self.git.discardFiles(files.items);
                     self.clearRange();
-                    return self.runMutationFiles(res, "discarded {d} file(s)", .{n});
+                    return self.runMutationFileList(res, files.items, "discarded {d} file(s)", .{n});
                 }
                 if (self.selectedDiscardDir()) |dir| {
                     var files: std.ArrayList(model.FileStatus) = .empty;
@@ -12331,13 +12548,13 @@ pub const App = struct {
                     }
                     const n = files.items.len;
                     const res = try self.git.discardFiles(files.items);
-                    return self.runMutationFiles(res, "discarded {d} file(s) under {s}/", .{ n, dir });
+                    return self.runMutationFileList(res, files.items, "discarded {d} file(s) under {s}/", .{ n, dir });
                 }
                 const file = self.selectedFile() orelse {
                     try self.setMessage("no file selected", .{});
                     return;
                 };
-                return self.runMutationFiles(try self.git.discardFile(file), "discarded {s}", .{file.path});
+                return self.runMutationPaths(try self.git.discardFile(file), &.{file.path}, "discarded {s}", .{file.path});
             },
             .discard_file_unstaged => {
                 if (self.rangeActive()) {
@@ -12351,7 +12568,7 @@ pub const App = struct {
                     const n = files.items.len;
                     const res = try self.git.discardUnstagedFiles(files.items);
                     self.clearRange();
-                    return self.runMutationFiles(res, "discarded unstaged changes in {d} file(s)", .{n});
+                    return self.runMutationFileList(res, files.items, "discarded unstaged changes in {d} file(s)", .{n});
                 }
                 if (self.selectedDiscardDir()) |dir| {
                     var files: std.ArrayList(model.FileStatus) = .empty;
@@ -12363,13 +12580,13 @@ pub const App = struct {
                     }
                     const n = files.items.len;
                     const res = try self.git.discardUnstagedFiles(files.items);
-                    return self.runMutationFiles(res, "discarded unstaged changes in {d} file(s) under {s}/", .{ n, dir });
+                    return self.runMutationFileList(res, files.items, "discarded unstaged changes in {d} file(s) under {s}/", .{ n, dir });
                 }
                 const file = self.selectedFile() orelse {
                     try self.setMessage("no file selected", .{});
                     return;
                 };
-                return self.runMutationFiles(try self.git.discardUnstaged(file), "discarded unstaged changes in {s}", .{file.path});
+                return self.runMutationPaths(try self.git.discardUnstaged(file), &.{file.path}, "discarded unstaged changes in {s}", .{file.path});
             },
             .remove_worktree_delete_branch => return branches_mod.deleteHeldBranch(self, .remove),
             .detach_worktree_delete_branch => return branches_mod.deleteHeldBranch(self, .detach),
@@ -12416,7 +12633,7 @@ pub const App = struct {
                     return;
                 };
                 const theirs = action == .take_theirs;
-                return self.runMutationFiles(try self.git.resolveConflict(file.path, theirs), "resolved {s}", .{file.path});
+                return self.runMutationPaths(try self.git.resolveConflict(file.path, theirs), &.{file.path}, "resolved {s}", .{file.path});
             },
             .resolve_blocks => {
                 const file = self.selectedFile() orelse {
@@ -14052,6 +14269,23 @@ pub const App = struct {
     /// resolve) — refreshes just the file list, so it stays snappy on big repos.
     pub fn runMutationFiles(self: *App, result: git_mod.ExecResult, comptime success_fmt: []const u8, args: anytype) !void {
         return self.runMutationScoped(result, Refresh.files, success_fmt, args);
+    }
+
+    /// `runMutationFiles` for a mutation that changed only `paths`: their rows
+    /// are reloaded at once (see `refreshFilePaths`), so the next key, such as a
+    /// second discard right behind the first, acts on the list as it now is. The
+    /// full reload follows as usual.
+    pub fn runMutationPaths(self: *App, result: git_mod.ExecResult, paths: []const []const u8, comptime success_fmt: []const u8, args: anytype) !void {
+        try self.runMutationScoped(result, Refresh.files, success_fmt, args);
+        self.refreshFilePaths(paths) catch {};
+    }
+
+    /// `runMutationPaths` for the files of a range or a directory.
+    fn runMutationFileList(self: *App, result: git_mod.ExecResult, files: []const model.FileStatus, comptime success_fmt: []const u8, args: anytype) !void {
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(self.allocator);
+        for (files) |file| try paths.append(self.allocator, file.path);
+        return self.runMutationPaths(result, paths.items, success_fmt, args);
     }
 
     /// Default mutation: refresh every view. Files reload synchronously; all the
@@ -21964,6 +22198,390 @@ fn testLineIndex(text: []const u8, line: []const u8) ?usize {
 }
 
 /// Point the Files selection at `path`, whatever order the panel lists files in.
+/// A real repository with the app pointed at its file list, for tests of what
+/// the list shows after an action. The script runs after `git init`.
+const FileRowsRepo = struct {
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    app: App,
+    no_files: [0]model.FileStatus = .{},
+    dir_buf: [200]u8 = undefined,
+    dir: []const u8 = "",
+    rows_buf: [1024]u8 = undefined,
+
+    const preamble =
+        \\set -e
+        \\git init -q
+        \\git config user.email t@t
+        \\git config user.name t
+        \\git config commit.gpgsign false
+        \\
+    ;
+
+    /// `self` must stay where it is afterwards: the app's Git points at `env`.
+    fn init(self: *FileRowsRepo, comptime script: []const u8) !void {
+        const a = std.testing.allocator;
+        const tio = std.testing.io;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.dir = try std.fmt.bufPrint(&self.dir_buf, ".zig-cache/tmp/{s}", .{self.tmp.sub_path});
+        self.env = std.process.Environ.Map.init(a);
+        errdefer self.env.deinit();
+        try testGitEnv(&self.env, self.dir);
+        try testRunSetup(a, tio, &self.env, self.dir, preamble ++ script);
+
+        self.no_files = .{};
+        self.app = try testApp(a, &self.no_files);
+        errdefer deinitTestApp(&self.app);
+        self.app.git = try git_mod.Git.initAt(a, tio, &self.env, self.dir);
+        errdefer self.app.git.deinit();
+        self.app.focus = .files;
+        try self.app.refreshFiles();
+    }
+
+    fn deinit(self: *FileRowsRepo) void {
+        self.app.data.deinit(std.testing.allocator);
+        self.app.git.deinit();
+        deinitTestApp(&self.app);
+        self.env.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// Change the repository behind the app's back, as another program would.
+    fn run(self: *FileRowsRepo, script: []const u8) !void {
+        try testRunSetup(std.testing.allocator, std.testing.io, &self.env, self.dir, script);
+    }
+
+    /// Run the queued mutation through the steps the TUI loop and its worker
+    /// take (see `mutationWorker` and `.mutation_done` in tui.zig). The
+    /// background worktree refresh never runs here, so any change to the list
+    /// comes from the mutation's own steps.
+    fn finishMutation(self: *FileRowsRepo) !void {
+        const app = &self.app;
+        const g = &app.git;
+        const job = app.takeMutation() orelse return error.NothingQueued;
+        var listed = app.takeListedPaths(job, page_alloc);
+        if (listed) |*l| l.prepare(page_alloc, g.io, g.environ, g.root, g.git_dir, job);
+        const result: ?git_mod.ExecResult = job.run(page_alloc, g.io, g.environ, g.root, g.git_dir) catch null;
+        if (listed) |*l| {
+            l.load(page_alloc, g.io, g.environ, g.root, g.git_dir, g.untracked_files);
+            app.applyListedStatus(l);
+            l.deinit(page_alloc);
+        }
+        try app.completeMutation(job, result, page_alloc);
+    }
+
+    /// The file list as the app holds it: one `XY path` line per row, with
+    /// ` <- old` after a renamed one.
+    fn rows(self: *FileRowsRepo) []const u8 {
+        var len: usize = 0;
+        for (self.app.data.files) |f| {
+            const line = if (f.previous_path) |prev|
+                std.fmt.bufPrint(self.rows_buf[len..], "{s} {s} <- {s}\n", .{ f.short_status, f.path, prev })
+            else
+                std.fmt.bufPrint(self.rows_buf[len..], "{s} {s}\n", .{ f.short_status, f.path });
+            len += (line catch break).len;
+        }
+        return self.rows_buf[0..len];
+    }
+};
+
+test "refreshFilePaths reloads the named rows only and queues the full reload (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\printf 'a\n' > a.txt
+        \\printf 'b\n' > b.txt
+        \\printf 'c\n' > c.txt
+        \\git add -A
+        \\git commit -qm init
+        \\printf 'a2\n' > a.txt
+        \\printf 'b2\n' > b.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    try std.testing.expectEqualStrings(" M a.txt\n M b.txt\n", t.rows());
+    try testSelectFile(app, "b.txt");
+
+    // a.txt gets staged and c.txt edited. Asked about a.txt, the list picks up
+    // a.txt alone: c.txt would take the full status this is there to avoid.
+    try t.run("git add a.txt && printf 'c2\\n' > c.txt");
+    app.worktree_refresh_requested = false;
+    const generation = app.refresh_generation;
+    try app.refreshFilePaths(&.{"a.txt"});
+    try std.testing.expectEqualStrings("M  a.txt\n M b.txt\n", t.rows());
+    // The full reload follows, and one already running is out of date.
+    try std.testing.expect(app.worktree_refresh_requested);
+    try std.testing.expect(app.refresh_generation != generation);
+    try std.testing.expectEqualStrings("b.txt", app.selectedFile().?.path);
+
+    // A path with nothing left to report loses its row; the cursor stays on its file.
+    try t.run("git reset -q && git checkout -- a.txt");
+    try app.refreshFilePaths(&.{"a.txt"});
+    try std.testing.expectEqualStrings(" M b.txt\n", t.rows());
+    try std.testing.expectEqualStrings("b.txt", app.selectedFile().?.path);
+
+    // A path the list did not hold gains one, in the list's order.
+    try t.run("printf 'new\\n' > aa.txt");
+    try app.refreshFilePaths(&.{ "c.txt", "aa.txt" });
+    try std.testing.expectEqualStrings("?? aa.txt\n M b.txt\n M c.txt\n", t.rows());
+    try std.testing.expectEqualStrings("b.txt", app.selectedFile().?.path);
+
+    // Too many paths for one narrow status: the rows wait for the full reload.
+    try t.run("git add b.txt");
+    const many: [git_mod.Git.max_status_paths + 1][]const u8 = @splat("b.txt");
+    app.worktree_refresh_requested = false;
+    try app.refreshFilePaths(&many);
+    try std.testing.expectEqualStrings("?? aa.txt\n M b.txt\n M c.txt\n", t.rows());
+    try std.testing.expect(app.worktree_refresh_requested);
+    try app.refreshFilePaths(many[0..git_mod.Git.max_status_paths]);
+    try std.testing.expectEqualStrings("?? aa.txt\nM  b.txt\n M c.txt\n", t.rows());
+}
+
+test "refreshFilePaths keeps a renamed file as one row, asked about either of its paths (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n' > old.txt
+        \\printf 'x\n' > other.txt
+        \\git add -A
+        \\git commit -qm init
+        \\git mv old.txt new.txt
+        \\printf 'tail\n' >> new.txt
+        \\printf 'y\n' > other.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    const listed = "RM new.txt <- old.txt\n M other.txt\n";
+    try std.testing.expectEqualStrings(listed, t.rows());
+
+    // Asked about the new path alone, git reports an added file: the row would
+    // lose the path it was renamed from.
+    try app.refreshFilePaths(&.{"new.txt"});
+    try std.testing.expectEqualStrings(listed, t.rows());
+    // Asked about the old path alone, it reports a deletion and no new file.
+    try app.refreshFilePaths(&.{"old.txt"});
+    try std.testing.expectEqualStrings(listed, t.rows());
+
+    // The paths handed in may be the rows' own, freed by the reload.
+    try testSelectFile(app, "new.txt");
+    try app.refreshFilePaths(&.{app.selectedFile().?.path});
+    try std.testing.expectEqualStrings(listed, t.rows());
+}
+
+test "discarding file after file discards each one, with no reload in between (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\printf 'a\n' > a.txt
+        \\printf 'b\n' > b.txt
+        \\printf 'c\n' > c.txt
+        \\git add -A
+        \\git commit -qm init
+        \\printf 'a2\n' > a.txt
+        \\printf 'b2\n' > b.txt
+        \\printf 'c2\n' > c.txt
+        \\printf 'u\n' > u.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    const a = std.testing.allocator;
+    try testSelectFile(app, "a.txt");
+
+    // `d`, enter, twice, faster than the background status can answer (it never
+    // runs here). The first discard has to take a.txt off the list, or the
+    // second one lands on a.txt again and b.txt keeps its change.
+    for (0..2) |_| {
+        try app.handleKey(.{ .codepoint = 'd' });
+        try std.testing.expectEqual(Mode.menu, app.mode);
+        try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    }
+    try std.testing.expectEqualStrings(" M c.txt\n?? u.txt\n", t.rows());
+    try std.testing.expectEqualStrings("c.txt", app.selectedFile().?.path);
+    {
+        const st = try testGitOut(app, a, &.{ "status", "--porcelain" });
+        defer a.free(st);
+        try std.testing.expectEqualStrings(" M c.txt\n?? u.txt\n", st);
+    }
+
+    // The same for an untracked file, which a discard deletes.
+    try testSelectFile(app, "u.txt");
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings(" M c.txt\n", t.rows());
+    try std.testing.expect(app.worktree_refresh_requested);
+}
+
+test "staging and discarding hunks keeps the file's row current without a full status (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "line $i"; done > f.txt
+        \\printf 'o\n' > other.txt
+        \\git add -A
+        \\git commit -qm init
+        \\sed -i.bak -e 's/^line 2$/line two/' -e 's/^line 18$/line eighteen/' f.txt && rm f.txt.bak
+    );
+    defer t.deinit();
+    const app = &t.app;
+    try std.testing.expectEqualStrings(" M f.txt\n", t.rows());
+    try testSelectFile(app, "f.txt");
+    try staging_mod.openStaging(app);
+    try std.testing.expectEqual(@as(usize, 2), app.staging.?.hunks.len);
+
+    // Another file changes meanwhile. A full status would list it; staging a
+    // hunk of f.txt looks at f.txt only.
+    try t.run("printf 'o2\\n' > other.txt");
+    app.staging_cursor = app.staging.?.hunks[0].start_line;
+    try staging_mod.applyStagingSelection(app);
+    try std.testing.expectEqualStrings("MM f.txt\n", t.rows());
+
+    // Discarding the other hunk leaves the file staged only.
+    app.staging_cursor = app.staging.?.hunks[0].start_line;
+    try staging_mod.discardStagingSelection(app);
+    try std.testing.expectEqualStrings("M  f.txt\n", t.rows());
+    try std.testing.expect(app.worktree_refresh_requested);
+}
+
+test "a hunk discarded in the side-by-side review reloads the file's row, not every panel (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "line $i"; done > f.txt
+        \\printf 'g\n' > g.txt
+        \\git add -A
+        \\git commit -qm init
+        \\sed -i.bak -e 's/^line 2$/line two/' -e 's/^line 18$/line eighteen/' f.txt && rm f.txt.bak
+        \\printf 'g2\n' > g.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings(" M f.txt\n M g.txt\n", t.rows());
+
+    // From the Files panel: the review opens over the Diff panel's text.
+    try testSelectFile(app, "g.txt");
+    a.free(app.diff);
+    app.diff = try app.git.rawFileDiff("g.txt", false, 3, .read);
+    try app.openDiffReview();
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqualStrings(" M f.txt\n", t.rows());
+    // Only the working tree changed: no reload of branches, commits and the rest.
+    try std.testing.expectEqual(@as(usize, 0), app.pending_scopes.count());
+    try std.testing.expect(app.worktree_refresh_requested);
+    if (app.mode == .diff_review) try app.handleKey(.{ .codepoint = vaxis.Key.escape });
+
+    // From the staging view, whose review used to leave the list untouched.
+    try testSelectFile(app, "f.txt");
+    try staging_mod.openStaging(app);
+    try app.openDiffReview();
+    try app.handleKey(.{ .codepoint = 'd' });
+    try app.handleKey(.{ .codepoint = 'd' });
+    try std.testing.expectEqualStrings("", t.rows());
+}
+
+test "a stash takes its files off the list as it ends, and a pop puts them back (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\printf 'a\n' > a.txt
+        \\printf 'b\n' > b.txt
+        \\git add -A
+        \\git commit -qm init
+        \\printf 'a2\n' > a.txt
+        \\printf 'b2\n' > b.txt
+        \\printf 'u\n' > u.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    const dirty = " M a.txt\n M b.txt\n?? u.txt\n";
+    try std.testing.expectEqualStrings(dirty, t.rows());
+
+    // A plain stash leaves untracked files where they are.
+    try app.requestMutation(.{ .stash_all = null }, .{ .gerund = "stashing", .refresh = App.Refresh.stash }, "stashed", .{});
+    try t.finishMutation();
+    try std.testing.expectEqualStrings("?? u.txt\n", t.rows());
+    // The full reload still follows.
+    try std.testing.expect(app.worktree_refresh_requested);
+
+    // The files a pop brings back are not on the list before it runs: git is
+    // asked which ones the stash holds while it is still there.
+    try app.requestMutation(.{ .stash_pop = 0 }, .{ .gerund = "popping stash", .refresh = App.Refresh.stash }, "popped", .{});
+    try t.finishMutation();
+    try std.testing.expectEqualStrings(dirty, t.rows());
+
+    // With untracked files stashed too, the list empties, and a pop onto the
+    // empty list brings all of them back.
+    try app.requestMutation(.{ .stash_untracked = null }, .{ .gerund = "stashing", .refresh = App.Refresh.stash }, "stashed", .{});
+    try t.finishMutation();
+    try std.testing.expectEqualStrings("", t.rows());
+    try app.requestMutation(.{ .stash_apply = 0 }, .{ .gerund = "applying stash", .refresh = App.Refresh.stash }, "applied", .{});
+    try t.finishMutation();
+    try std.testing.expectEqualStrings(dirty, t.rows());
+}
+
+test "takeListedPaths asks about the list only when a mutation can change it (e2e)" {
+    var t: FileRowsRepo = undefined;
+    try t.init(
+        \\printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n' > old.txt
+        \\printf 'x\n' > other.txt
+        \\git add -A
+        \\git commit -qm init
+        \\git mv old.txt new.txt
+        \\printf 'y\n' > other.txt
+    );
+    defer t.deinit();
+    const app = &t.app;
+    try std.testing.expectEqualStrings("R  new.txt <- old.txt\n M other.txt\n", t.rows());
+    const commit = Mutation{ .commit = .{ .message = "m", .no_verify = false } };
+
+    // Both paths of the renamed file are asked about, so git pairs them again.
+    app.mutation_refresh = App.Refresh.commit;
+    {
+        var listed = app.takeListedPaths(commit, page_alloc).?;
+        defer listed.deinit(page_alloc);
+        try std.testing.expectEqual(@as(usize, 3), listed.paths.len);
+        try std.testing.expectEqualStrings("new.txt", listed.paths[0]);
+        try std.testing.expectEqualStrings("old.txt", listed.paths[1]);
+        try std.testing.expectEqualStrings("other.txt", listed.paths[2]);
+
+        // A commit made behind the list's back: the rows it took are gone.
+        try t.run("git commit -qm rename");
+        const g = &app.git;
+        listed.load(page_alloc, g.io, g.environ, g.root, g.git_dir, g.untracked_files);
+        app.applyListedStatus(&listed);
+        try std.testing.expectEqualStrings(" M other.txt\n", t.rows());
+
+        // A stage toggle waiting to be flushed shows what the user asked for,
+        // which git does not have yet: the re-read rows must not undo it.
+        try staging_mod.queueStageOp(app, "other.txt", true);
+        try std.testing.expectEqualStrings("M  other.txt\n", t.rows());
+        app.applyListedStatus(&listed);
+        try std.testing.expectEqualStrings("M  other.txt\n", t.rows());
+        staging_mod.clearStagePending(app);
+    }
+
+    // The Files panel's own stage batch already changed its rows.
+    try std.testing.expect(app.takeListedPaths(.{ .stage_batch = .{ .all = null, .add = &.{}, .reset = &.{} } }, page_alloc) == null);
+    // A mutation that does not touch the working tree.
+    app.mutation_refresh = App.Refresh.branches;
+    try std.testing.expect(app.takeListedPaths(commit, page_alloc) == null);
+
+    // An empty list has nothing to re-read, unless the mutation brings files.
+    app.mutation_refresh = App.Refresh.stash;
+    app.data.replaceFiles(std.testing.allocator, &.{});
+    try std.testing.expect(app.takeListedPaths(commit, page_alloc) == null);
+    {
+        var listed = app.takeListedPaths(.{ .stash_pop = 0 }, page_alloc).?;
+        defer listed.deinit(page_alloc);
+        try std.testing.expectEqual(@as(usize, 0), listed.paths.len);
+        // With no path the status would cover the whole tree, so none is run.
+        const g = &app.git;
+        listed.load(page_alloc, g.io, g.environ, g.root, g.git_dir, g.untracked_files);
+        try std.testing.expect(listed.porcelain == null);
+    }
+
+    // Too long a list for one limited status waits for the full reload.
+    try t.run("for i in $(seq 1 65); do printf x > \"n$i.txt\"; done");
+    try app.refreshFiles();
+    try std.testing.expect(app.data.files.len > git_mod.Git.max_status_paths);
+    try std.testing.expect(app.takeListedPaths(commit, page_alloc) == null);
+}
+
 fn testSelectFile(app: *App, path: []const u8) !void {
     for (0..app.data.files.len) |i| {
         app.file_index = i;

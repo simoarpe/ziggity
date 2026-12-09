@@ -391,12 +391,12 @@ fn stageUntrackedSelection(app: *App, parsed: diff_mod.ParsedDiff, hunk_index: u
         const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
         try app.setMessage("stage failed: {s}", .{if (stderr.len > 0) stderr else "git error"});
         // It may have been staged elsewhere: show the file as it stands now.
-        app.refreshFiles() catch {};
+        app.refreshFilePaths(&.{app.staging_path}) catch {};
         return reloadStagingAfterEdit(app);
     }
     try app.setMessage("staged {s}", .{if (on_header) "hunk" else "selection"});
     app.staging_anchor = null;
-    app.refreshFiles() catch {};
+    app.refreshFilePaths(&.{app.staging_path}) catch {};
     try reloadStagingAfterEdit(app);
     if (on_header) advanceToNextHunk(app) else advanceToNextStageable(app);
 }
@@ -483,10 +483,11 @@ pub fn applyStagingSelection(app: *App) !void {
     const scope = if (on_header) "hunk" else "selection";
     try app.setMessage("{s} {s}", .{ verb, scope });
     app.staging_anchor = null;
-    // Staging a line only touches the index — scoped (fast) reload. Keep the
-    // cursor where it is so repeated space keeps staging the lines that shift up
-    // into its position, and don't flip to the other side when this one empties.
-    app.refreshFiles() catch {};
+    // Staging a line only touches this file's index entry, so reload just its
+    // row. Keep the cursor where it is so repeated space keeps staging the lines
+    // that shift up into its position, and don't flip to the other side when
+    // this one empties.
+    app.refreshFilePaths(&.{app.staging_path}) catch {};
     try reloadStagingAfterEdit(app);
     // Keep the cursor on an actionable spot so repeated `space` flows on instead
     // of stalling: a line stage moves to the next change (context between changes,
@@ -601,11 +602,11 @@ fn applyStagingDiscard(app: *App, patch: []const u8, staged: bool, whole_hunk: b
     const scope = if (whole_hunk) "hunk" else "selection";
     try app.setMessage("discarded {s}", .{scope});
     app.staging_anchor = null;
-    // Discarding rewrites the working tree (and, on the staged side, the index),
-    // so refresh the file list and reload the staging diff. Keep the cursor put
-    // so repeated `d` keeps discarding whatever shifts into its position, and
-    // don't flip to the other side when this one empties.
-    app.refreshFiles() catch {};
+    // Discarding rewrites this file in the working tree (and, on the staged
+    // side, the index), so reload its row and the staging diff. Keep the cursor
+    // put so repeated `d` keeps discarding whatever shifts into its position,
+    // and don't flip to the other side when this one empties.
+    app.refreshFilePaths(&.{app.staging_path}) catch {};
     try reloadStagingAfterEdit(app);
     // Same as a stage: keep the cursor on an actionable spot so repeated `d`
     // flows on — the next change for a line discard, the next hunk header for a

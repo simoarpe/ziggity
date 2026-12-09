@@ -867,6 +867,31 @@ pub const Git = struct {
         return parseStatus(self.allocator, output_bytes);
     }
 
+    /// The most paths one limited status is asked about (see
+    /// `statusPorcelainFor`). Its cost grows with the list, so past this the
+    /// full status, off the UI thread, serves better.
+    pub const max_status_paths = 64;
+
+    /// Raw `git status --porcelain -z` bytes for just these paths. A full status
+    /// walks the whole working tree looking for untracked files, which is most
+    /// of what it costs in a large repository; limited to a few paths it reads
+    /// only those. A path with nothing to report gives no entry. Both paths of a
+    /// rename must be listed for git to pair them into one entry.
+    pub fn statusPorcelainFor(self: *Git, paths: []const []const u8) ![]u8 {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.allocator);
+        try argv.appendSlice(self.allocator, &.{ literal_pathspecs, "status", "--porcelain", "-z", self.untracked_files.flag(), "--find-renames=50%", "--" });
+        try argv.appendSlice(self.allocator, paths);
+        return self.output(argv.items);
+    }
+
+    /// The file list rows for just these paths (see `statusPorcelainFor`).
+    pub fn loadFilesFor(self: *Git, paths: []const []const u8) ![]model.FileStatus {
+        const output_bytes = try self.statusPorcelainFor(paths);
+        defer self.allocator.free(output_bytes);
+        return parseStatus(self.allocator, output_bytes);
+    }
+
     pub fn loadBranches(self: *Git) ![]model.Branch {
         // `alphabetical` sorts by ref name; `date`/`recency` start from
         // most-recent commit first. `recency` is then reordered by the reflog.
@@ -2278,6 +2303,44 @@ pub const Git = struct {
         const selector = try std.fmt.allocPrint(self.allocator, "stash@{{{d}}}", .{index});
         defer self.allocator.free(selector);
         return self.exec(&.{ "stash", "apply", selector });
+    }
+
+    /// The paths a stash entry would bring back: its tracked changes, plus the
+    /// untracked files it holds when it was made with them (git keeps those in
+    /// a third parent commit). Owned by the caller.
+    pub fn stashPaths(self: *Git, index: usize) ![][]const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (names.items) |name| self.allocator.free(name);
+            names.deinit(self.allocator);
+        }
+        var base_buf: [48]u8 = undefined;
+        var stash_buf: [48]u8 = undefined;
+        var untracked_buf: [48]u8 = undefined;
+        const base = try std.fmt.bufPrint(&base_buf, "stash@{{{d}}}^1", .{index});
+        const stash = try std.fmt.bufPrint(&stash_buf, "stash@{{{d}}}", .{index});
+        const untracked = try std.fmt.bufPrint(&untracked_buf, "stash@{{{d}}}^3", .{index});
+
+        const tracked_names = try self.output(&.{ "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", base, stash });
+        defer self.allocator.free(tracked_names);
+        try self.appendNames(&names, tracked_names);
+        // A stash without untracked files has no third parent, and this fails.
+        if (self.output(&.{ "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", untracked })) |untracked_names| {
+            defer self.allocator.free(untracked_names);
+            try self.appendNames(&names, untracked_names);
+        } else |_| {}
+        return names.toOwnedSlice(self.allocator);
+    }
+
+    /// Append an owned copy of each NUL-terminated name in `bytes`.
+    fn appendNames(self: *Git, names: *std.ArrayList([]const u8), bytes: []const u8) !void {
+        var it = std.mem.splitScalar(u8, bytes, 0);
+        while (it.next()) |name| {
+            if (name.len == 0) continue;
+            const copy = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(copy);
+            try names.append(self.allocator, copy);
+        }
     }
 
     pub fn stashPop(self: *Git, index: usize) !ExecResult {
