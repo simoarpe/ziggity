@@ -16,6 +16,14 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- The Nix package builds again. Two tests added in 0.74.0 set up their
+  repository with `sed`, which the Nix build does not provide while it runs the
+  test suite, so both failed there and the build stopped. That affected
+  `nix run github:simoarpe/ziggity` and any package built from the 0.74.0 tag.
+  The tests now use only the shell itself. The released binaries, Homebrew and
+  Scoop were not affected.
+
 ## [0.74.0] - 2026-12-09
 
 ### Fixed

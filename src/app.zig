@@ -20617,6 +20617,11 @@ fn testGitEnv(env: *std.process.Environ.Map, home: []const u8) !void {
 }
 
 /// Run `script` with `sh -c` in `dir_path`; returns error.SetupFailed on nonzero.
+///
+/// Keep scripts to git, the shell's own commands, coreutils and grep. The Nix
+/// build runs this suite with nothing else on PATH (see `postPatch` in
+/// nix/package.nix), so a script that reaches for sed, awk or find passes
+/// everywhere else and fails there.
 fn testRunSetup(allocator: std.mem.Allocator, tio: std.Io, env: *std.process.Environ.Map, dir_path: []const u8, script: []const u8) !void {
     var sh = [_][]const u8{ "sh", "-c", script };
     const r = try std.process.run(allocator, tio, .{
@@ -22416,7 +22421,9 @@ test "staging and discarding hunks keeps the file's row current without a full s
         \\printf 'o\n' > other.txt
         \\git add -A
         \\git commit -qm init
-        \\sed -i.bak -e 's/^line 2$/line two/' -e 's/^line 18$/line eighteen/' f.txt && rm f.txt.bak
+        \\for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        \\  case $i in 2) echo "line two" ;; 18) echo "line eighteen" ;; *) echo "line $i" ;; esac
+        \\done > f.txt
     );
     defer t.deinit();
     const app = &t.app;
@@ -22446,7 +22453,9 @@ test "a hunk discarded in the side-by-side review reloads the file's row, not ev
         \\printf 'g\n' > g.txt
         \\git add -A
         \\git commit -qm init
-        \\sed -i.bak -e 's/^line 2$/line two/' -e 's/^line 18$/line eighteen/' f.txt && rm f.txt.bak
+        \\for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        \\  case $i in 2) echo "line two" ;; 18) echo "line eighteen" ;; *) echo "line $i" ;; esac
+        \\done > f.txt
         \\printf 'g2\n' > g.txt
     );
     defer t.deinit();
