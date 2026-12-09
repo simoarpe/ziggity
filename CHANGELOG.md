@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.75.0] - 2026-12-09
+
 ### Fixed
 - The Nix package builds again. Two tests added in 0.74.0 set up their
   repository with `sed`, which the Nix build does not provide while it runs the
