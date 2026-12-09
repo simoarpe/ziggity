@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.74.0] - 2026-12-09
+
 ### Fixed
 - Staging or discarding a hunk or a line no longer waits for a full
   `git status` every time. On a large repository that status takes around half
