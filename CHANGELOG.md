@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.76.0] - 2026-12-14
+
 ### Fixed
 - On Windows, opening a file in a terminal editor such as Neovim (`e`) no
   longer leaves the editor ignoring every key. ziggity kept a Windows key
