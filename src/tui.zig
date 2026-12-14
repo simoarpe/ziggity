@@ -1420,6 +1420,15 @@ fn runEditor(
     writer.writeAll(focus_events_reset) catch {};
     writer.flush() catch {};
     if (has_termios) std.posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {}; // cooked mode
+    // vaxis enables win32-input-mode in `Tty.init` and only undoes it in
+    // `deinit`. Left on, ConPTY sends the editor key records it cannot parse.
+    const has_console_modes = @hasField(vaxis.Tty, "initial_input_mode");
+    if (has_console_modes) {
+        writer.writeAll("\x1b[?9001l") catch {};
+        writer.flush() catch {};
+        vaxis.Tty.setConsoleMode(tty.stdin, tty.initial_input_mode) catch {};
+        vaxis.Tty.setConsoleMode(tty.stdout, tty.initial_output_mode) catch {};
+    }
 
     if (std.process.spawn(io, .{
         .argv = &argv,
@@ -1431,6 +1440,11 @@ fn runEditor(
     } else |_| {}
 
     // Reclaim the terminal.
+    if (has_console_modes) {
+        vaxis.Tty.setConsoleMode(tty.stdin, vaxis.Tty.input_raw_mode) catch {};
+        vaxis.Tty.setConsoleMode(tty.stdout, vaxis.Tty.output_raw_mode) catch {};
+        writer.writeAll("\x1b[?9001h") catch {};
+    }
     if (has_termios) {
         _ = vaxis.Tty.makeRaw(tty.fd.handle) catch {};
     }

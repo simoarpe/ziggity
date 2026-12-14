@@ -16,6 +16,15 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Fixed
+- On Windows, opening a file in a terminal editor such as Neovim (`e`) no
+  longer leaves the editor ignoring every key. ziggity kept a Windows key
+  reporting mode switched on while the editor ran, so the editor received
+  input it could not read and the only way out was to kill the terminal. The
+  mode is now switched off before the editor starts and back on when it exits.
+  This has been broken since 0.61.0. The same fix covers the editor opened to
+  resolve a conflict.
+
 ## [0.75.0] - 2026-12-09
 
 ### Fixed
