@@ -90,7 +90,7 @@ pub fn runAskpassHelper(init: std.process.Init) !void {
         init.environ_map.get(askpass_env_pass)) orelse "";
 
     var out_buffer: [4096]u8 = undefined;
-    var out_writer: std.Io.File.Writer = .init(.stdout(), init.io, &out_buffer);
+    var out_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &out_buffer);
     const writer = &out_writer.interface;
     try writer.writeAll(value);
     try writer.writeByte('\n');

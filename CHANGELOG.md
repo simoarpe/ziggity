@@ -29,6 +29,11 @@ Releases before 0.55.0 are listed on the
   the result, also when there is nothing new or GitHub cannot be reached. It
   works with `update_check = false` too. Remap it with `key.check_for_update`.
 
+### Fixed
+- `ziggity --version`, `--help` and error messages no longer overwrite the
+  start of a file when their output is redirected into one that already has
+  text in it, for example with `>>`.
+
 ## [0.76.0] - 2026-12-14
 
 ### Fixed

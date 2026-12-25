@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 
     ziggity.tui.run(init, &app) catch |err| {
         var buf: [1024]u8 = undefined;
-        var w: std.Io.File.Writer = .init(.stderr(), init.io, &buf);
+        var w: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &buf);
         const writer = &w.interface;
         // Coerce to `anyerror` so the switch is independent of run()'s exact
         // inferred error set.
@@ -86,18 +86,18 @@ fn handleCliFlags(init: std.process.Init) !bool {
     const arg = it.next() orelse return false;
 
     if (eqAny(arg, &.{ "-h", "--help" })) {
-        try writeStdout(init, help_text);
+        try writeText(.stdout(), init.io, help_text);
         return true;
     }
     if (eqAny(arg, &.{ "-v", "-V", "--version" })) {
-        try writeStdout(init, "ziggity " ++ build_options.version ++ "\n");
+        try writeText(.stdout(), init.io, "ziggity " ++ build_options.version ++ "\n");
         return true;
     }
     // Ziggity takes no options; flag it so a typo (e.g. `--verison`) isn't
     // silently swallowed into launching the TUI. A non-`-` argument is ignored.
     if (arg.len > 0 and arg[0] == '-') {
         var buf: [256]u8 = undefined;
-        var w: std.Io.File.Writer = .init(.stderr(), init.io, &buf);
+        var w: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &buf);
         w.interface.print("ziggity: unknown option '{s}'\nTry 'ziggity --help'.\n", .{arg}) catch {};
         w.interface.flush() catch {};
         std.process.exit(2);
@@ -112,9 +112,13 @@ fn eqAny(arg: []const u8, options: []const []const u8) bool {
     return false;
 }
 
-fn writeStdout(init: std.process.Init, text: []const u8) !void {
+/// Print `text` where `file` currently stands. Every writer on stdout or stderr
+/// here is a streaming one: the default counts positions from the start of the
+/// file, so output redirected into a file that already has text in it (`>>`, or
+/// a script's log) would overwrite that text.
+fn writeText(file: std.Io.File, io: std.Io, text: []const u8) !void {
     var buf: [512]u8 = undefined;
-    var w: std.Io.File.Writer = .init(.stdout(), init.io, &buf);
+    var w: std.Io.File.Writer = .initStreaming(file, io, &buf);
     try w.interface.writeAll(text);
     try w.interface.flush();
 }
@@ -124,7 +128,7 @@ fn writeStdout(init: std.process.Init, text: []const u8) !void {
 /// continue, false if the user declined. A failed `git init` reports and exits.
 fn offerCreateRepo(init: std.process.Init) bool {
     var out_buf: [256]u8 = undefined;
-    var out_w: std.Io.File.Writer = .init(.stderr(), init.io, &out_buf);
+    var out_w: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &out_buf);
     const out = &out_w.interface;
     out.writeAll("Not in a git repository. Create one here? (y/N) ") catch {};
     out.flush() catch {};
@@ -166,7 +170,7 @@ fn offerCreateRepo(init: std.process.Init) bool {
 /// Report a non-repo startup failure on stderr (no error-return trace).
 fn reportStartupError(init: std.process.Init, err: anyerror) void {
     var buf: [1024]u8 = undefined;
-    var w: std.Io.File.Writer = .init(.stderr(), init.io, &buf);
+    var w: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &buf);
     const writer = &w.interface;
     writer.print("ziggity: startup failed: {s}\n", .{@errorName(err)}) catch {};
     writer.flush() catch {};
@@ -174,4 +178,18 @@ fn reportStartupError(init: std.process.Init, err: anyerror) void {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "writeText adds to redirected output instead of overwriting it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(io, "log", .{});
+        defer file.close(io);
+        try writeText(file, io, "a line that was there\n");
+        try writeText(file, io, "ziggity\n");
+    }
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a line that was there\nziggity\n", try tmp.dir.readFile(io, "log", &buf));
 }
