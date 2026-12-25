@@ -16,6 +16,8 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+## [0.77.0] - 2026-12-25
+
 ### Added
 - ziggity now tells you when a newer version is out: a small badge appears on
   the top border of the main panel, where it covers nothing and interrupts
