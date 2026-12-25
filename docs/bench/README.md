@@ -98,7 +98,8 @@ excluded here and reported on their own row.
 and takes the high water mark.
 
 **Network during load** reports whether a `fetch` or `ls-remote` lands inside
-that load phase. Both tools fetch eventually. The row is about whether you
+that load phase, meaning it starts before the last of the other calls has
+finished. Both tools fetch eventually. The row is about whether you
 wait for it before the interface is usable.
 
 **Resident memory** is RSS, sampled every 5 ms for the first three seconds and

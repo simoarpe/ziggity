@@ -457,6 +457,10 @@ pub const Config = struct {
     /// out `refresh_interval_secs`. `0` disables the poll (history still refreshes
     /// on the slower working-tree cadence, after operations, and on focus).
     external_change_interval_secs: u16 = 2,
+    /// Look for a newer ziggity release once everything has loaded, and show a
+    /// badge on the main panel when there is one. Only ever a notice, and silent
+    /// when offline.
+    update_check: bool = true,
     /// Local Branches panel ordering: `date` (default), `recency`, or `alphabetical`.
     branch_sort_order: model.BranchSortOrder = .date,
     /// Files panel ordering: `name` (default, by path — a file keeps its place as
@@ -672,6 +676,10 @@ pub const Config = struct {
         }
         if (std.mem.eql(u8, key, "external_change_interval_secs")) {
             self.external_change_interval_secs = std.fmt.parseInt(u16, value, 10) catch self.external_change_interval_secs;
+            return;
+        }
+        if (std.mem.eql(u8, key, "update_check")) {
+            if (parseBool(value)) |on| self.update_check = on;
             return;
         }
         if (std.mem.eql(u8, key, "highlight_conventional_commits")) {
@@ -942,6 +950,15 @@ test "fetch_interval_secs defaults to 60 and parses (0 disables)" {
     var off: Config = .{};
     off.applyBytes("fetch_interval_secs = 0");
     try std.testing.expectEqual(@as(u16, 0), off.fetch_interval_secs);
+}
+
+test "update_check defaults to on and parses" {
+    var cfg: Config = .{};
+    try std.testing.expect(cfg.update_check);
+    cfg.applyBytes("update_check = false");
+    try std.testing.expect(!cfg.update_check);
+    cfg.applyBytes("update_check = true");
+    try std.testing.expect(cfg.update_check);
 }
 
 test "commit_summary_limit parses and defaults to 50" {

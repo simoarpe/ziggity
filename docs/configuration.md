@@ -187,6 +187,13 @@ fetch_interval_secs = 60
 # on the slower working tree cadence, after operations, and on focus). Default 2.
 external_change_interval_secs = 2
 
+# Look for a newer ziggity release once everything has loaded, and show a badge
+# on the main panel when there is one. It is a single `git ls-remote` of
+# ziggity's own release tags on GitHub, once per launch, in the background. It
+# sends nothing about you or your repositories, stays quiet when it fails, and
+# never installs anything. Set to false to turn it off. Default true.
+update_check = true
+
 # Side panel layout: the Status panel is a fixed height, the Files, Branches
 # and Commits lists share the rest equally, and Stash stays small unless it
 # is focused. Enable the accordion to grow the focused list panel.

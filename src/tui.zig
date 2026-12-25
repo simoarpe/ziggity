@@ -19,6 +19,7 @@ const graphlanes_mod = @import("graphlanes.zig");
 const aiauthor_mod = @import("aiauthor.zig");
 const worddiff = @import("worddiff.zig");
 const sidebyside = @import("sidebyside.zig");
+const updatecheck_mod = @import("updatecheck.zig");
 
 /// Active theme, set from config at startup and read by `styles()`.
 var ui_theme: config_mod.Theme = .{};
@@ -56,6 +57,7 @@ const Event = union(enum) {
     external_check_tick,
     external_check_done,
     bg_fetch_done,
+    update_check_done,
     commit_graph_done,
     command_done,
     preview_done,
@@ -352,6 +354,21 @@ fn bgFetchWorker(fr: *BgFetchRun) void {
         async_allocator.free(r.stderr);
     } else |_| {}
     _ = fr.loop.tryPostEvent(.bg_fetch_done) catch false;
+}
+
+/// The look for a newer ziggity release (config `update_check`), off the UI loop
+/// because it waits on the network. It never touches the open repository, so
+/// switching repositories leaves it running.
+const UpdateCheckRun = struct {
+    io: std.Io,
+    loop: *vaxis.Loop(Event),
+    environ: *std.process.Environ.Map,
+    result: ?updatecheck_mod.Version = null,
+};
+
+fn updateCheckWorker(ur: *UpdateCheckRun) void {
+    ur.result = updatecheck_mod.newestRelease(async_allocator, ur.io, ur.environ, updatecheck_mod.repo_url);
+    _ = ur.loop.tryPostEvent(.update_check_done) catch false;
 }
 
 /// A background refresh of git's commit-graph cache (see `Git.ensureCommitGraph`),
@@ -745,6 +762,9 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     var bg_fetch_run: BgFetchRun = undefined;
     var bg_fetch_future: ?std.Io.Future(void) = null;
     defer if (bg_fetch_future) |*f| f.cancel(io);
+    var update_check_run: UpdateCheckRun = undefined;
+    var update_check_future: ?std.Io.Future(void) = null;
+    defer if (update_check_future) |*f| f.cancel(io);
     var commit_graph_run: CommitGraphRun = undefined;
     var commit_graph_future: ?std.Io.Future(void) = null;
     defer if (commit_graph_future) |*f| f.cancel(io); // a pure cache, safe to interrupt
@@ -856,6 +876,13 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                     // New remote-tracking refs: refresh the status summary
                     // (ahead/behind) and the branch list (its arrows).
                     app.refreshViews(app_mod.ScopeSet.init(.{ .files = true, .branches = true }));
+                }
+            },
+            .update_check_done => {
+                if (update_check_future) |*f| {
+                    f.await(io);
+                    update_check_future = null;
+                    app.newest_release = update_check_run.result;
                 }
             },
             .commit_graph_done => {
@@ -1353,6 +1380,16 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 };
                 render_needed = true;
             }
+        }
+
+        // Everything has loaded and nothing else is running: the moment to look
+        // for a newer ziggity release, out of the way of anything the user is
+        // waiting for.
+        const all_loaded = !app.foregroundBusy() and preview_future == null and worktree_future == null and
+            scoped_load_future == null and commit_graph_future == null and pr_status_future == null;
+        if (all_loaded and app.takeUpdateCheck()) {
+            update_check_run = .{ .io = io, .loop = &loop, .environ = app.git.environ };
+            update_check_future = io.concurrent(updateCheckWorker, .{&update_check_run}) catch null;
         }
 
         // Reflect foreground-busy state for the ticker (spinner animation speed).
@@ -2074,6 +2111,7 @@ fn render(vx: *vaxis.Vaxis, app: *app_mod.App) void {
             drawDiff(main, app);
         }
     }
+    drawUpdateBadge(root, mx, my, mw, app);
     }
     // Indent the footer by one column so it lines up with the panel content
     // (just inside the left `│` border) and clears the terminal's rounded
@@ -3934,6 +3972,36 @@ fn drawStatusTitleBar(root: vaxis.Window, x: u16, y: u16, w: u16, focused: bool,
     }
 }
 
+/// Label a newer release on the right of the main panel's top border, where it
+/// covers nothing and asks for nothing. The wording shortens to fit beside the
+/// panel's title, whichever one the current view has drawn, and gives way
+/// entirely when there is no room.
+fn drawUpdateBadge(root: vaxis.Window, x: u16, y: u16, w: u16, app: *const app_mod.App) void {
+    const version = app.availableUpdate() orelse return;
+    if (w < 4) return;
+    const raw = root.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = 1 });
+    // The free stretch of border, from the right: one border cell stays on
+    // either side of the badge.
+    const end = w - 2;
+    var start = end;
+    while (start > 1) : (start -= 1) {
+        const cell = raw.readCell(start - 1, 0) orelse break;
+        if (!std.mem.eql(u8, cell.char.grapheme, "─")) break;
+    }
+    var buf: [96]u8 = undefined;
+    const label = updateBadgeLabel(&buf, version, end - start -| 1) orelse return;
+    // Dark text on a filled label, like the ref labels in the commit graph.
+    _ = printSpan(raw, 0, end - @as(u16, @intCast(label.len)), label, .{ .fg = .{ .index = 0 }, .bg = .{ .index = ui_theme.header } });
+}
+
+/// The longest wording of the update badge that fits in `room` columns.
+fn updateBadgeLabel(buf: []u8, version: updatecheck_mod.Version, room: usize) ?[]const u8 {
+    const full = std.fmt.bufPrint(buf, " ziggity {d}.{d}.{d} available ", .{ version.major, version.minor, version.patch }) catch return null;
+    if (full.len <= room) return full;
+    const short = std.fmt.bufPrint(buf, " ziggity {d}.{d}.{d} ", .{ version.major, version.minor, version.patch }) catch return null;
+    return if (short.len <= room) short else null;
+}
+
 fn drawStatus(win: vaxis.Window, app: *const app_mod.App) void {
     const st = styles();
 
@@ -4848,7 +4916,6 @@ fn drawStash(win: vaxis.Window, app: *const app_mod.App) void {
 // --- Status-panel "about" splash (banner + repo info + a rotating donut) ---
 
 /// The app version, sourced from `build.zig.zon` at build time so it can't drift.
-const app_version = @import("build_options").version;
 
 /// 5-row block-font glyphs (each 5 columns, `#` = filled) for the banner word.
 fn bannerGlyph(c: u8) [5][]const u8 {
@@ -4999,7 +5066,12 @@ fn drawAbout(win: vaxis.Window, app: *app_mod.App) void {
     aboutLine(win, app, &row, &slot, copyright, st.normal);
     aboutUrlLine(win, app, &row, &slot, "https://github.com/simoarpe/ziggity", withFg(st.normal, ui_theme.accent));
     var vbuf: [48]u8 = undefined;
-    aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&vbuf, "version {s}", .{app_version}) catch "version", st.normal);
+    aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&vbuf, "version {s}", .{updatecheck_mod.running_version}) catch "version", st.normal);
+    if (app.availableUpdate()) |v| {
+        var ubuf: [96]u8 = undefined;
+        aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&ubuf, "{d}.{d}.{d} is available, see what's new:", .{ v.major, v.minor, v.patch }) catch "a new version is available:", st.header);
+        aboutUrlLine(win, app, &row, &slot, updatecheck_mod.releases_url, withFg(st.normal, ui_theme.accent));
+    }
     row += 1;
 
     // The repo status the user likes (from the loaded data, not the git preview).
@@ -7304,4 +7376,15 @@ test "help lines contain searchable, highlightable terms" {
     try std.testing.expect(found_stash_header);
     // Smart case: a lowercase query finds a capitalised header occurrence.
     try std.testing.expect(textmatch.findSmart("Stash", "stash", 0) != null);
+}
+
+test "updateBadgeLabel shortens to the room it has" {
+    var buf: [96]u8 = undefined;
+    const v: updatecheck_mod.Version = .{ .major = 0, .minor = 78, .patch = 0 };
+    try std.testing.expectEqualStrings(" ziggity 0.78.0 available ", updateBadgeLabel(&buf, v, 60).?);
+    try std.testing.expectEqualStrings(" ziggity 0.78.0 available ", updateBadgeLabel(&buf, v, 26).?);
+    try std.testing.expectEqualStrings(" ziggity 0.78.0 ", updateBadgeLabel(&buf, v, 25).?);
+    try std.testing.expectEqualStrings(" ziggity 0.78.0 ", updateBadgeLabel(&buf, v, 16).?);
+    try std.testing.expect(updateBadgeLabel(&buf, v, 15) == null);
+    try std.testing.expect(updateBadgeLabel(&buf, v, 0) == null);
 }

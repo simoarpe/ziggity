@@ -16,6 +16,16 @@ Releases before 0.55.0 are listed on the
 
 ## [Unreleased]
 
+### Added
+- ziggity now tells you when a newer version is out: a small badge appears on
+  the top border of the main panel, where it covers nothing and interrupts
+  nothing. The about screen (press `1`) shows the new version too, with a link
+  to the release notes. ziggity looks once per launch, after everything has
+  loaded, by asking GitHub for its own release tags with `git ls-remote`. It
+  sends nothing about you or your repositories, stays quiet when you are
+  offline, and never installs anything itself. Set `update_check = false` to
+  turn it off.
+
 ## [0.76.0] - 2026-12-14
 
 ### Fixed

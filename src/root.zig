@@ -21,6 +21,7 @@ pub const stash = @import("stash.zig");
 pub const staging = @import("staging.zig");
 pub const textmatch = @import("textmatch.zig");
 pub const tui = @import("tui.zig");
+pub const updatecheck = @import("updatecheck.zig");
 pub const worddiff = @import("worddiff.zig");
 
 test {

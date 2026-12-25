@@ -573,8 +573,9 @@ zig build -Doptimize=ReleaseFast           # optimized build
 Supporting modules split cohesive areas out of `app.zig`: `staging.zig`,
 `patch.zig`, `commitops.zig`, `rebaseplan.zig`, `drills.zig`,
 `diffmode.zig`, `stash.zig`, `branches.zig`, `commits.zig`, `filetree.zig`,
-`commitgraph.zig`, `editor.zig`, `diff.zig`, `credentials.zig`. All Git data
-is loaded through `git` commands rather than reimplementing Git internals.
+`commitgraph.zig`, `editor.zig`, `diff.zig`, `credentials.zig`,
+`updatecheck.zig`. All Git data is loaded through `git` commands rather than
+reimplementing Git internals.
 
 The gif tapes under `docs/assets/` regenerate with
 [vhs](https://github.com/charmbracelet/vhs); run

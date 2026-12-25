@@ -296,7 +296,11 @@ def load_phase(timeline, gap_ms=400):
         if len(c) >= 3:                          # the fan-out
             break
     net = [e for e in load if re.search(r"\b(fetch|ls-remote)\b", e["cmd"])]
-    return [e for e in load if e not in net], net
+    local = [e for e in load if e not in net]
+    # A network call that starts once every other call has finished comes after
+    # the load, however closely it follows.
+    loaded = max((e["t_ms"] + e["dur_ms"] for e in local), default=0)
+    return local, [e for e in net if e["t_ms"] < loaded]
 
 
 # --------------------------------------------------------------------------

@@ -25,6 +25,7 @@ const model = @import("model.zig");
 const patch_mod = @import("patch.zig");
 const prstatus = @import("prstatus.zig");
 const recentrepos = @import("recentrepos.zig");
+const updatecheck = @import("updatecheck.zig");
 const diffwrap = @import("diffwrap.zig");
 const staging_mod = @import("staging.zig");
 const textmatch = @import("textmatch.zig");
@@ -4512,6 +4513,10 @@ pub const App = struct {
     /// Set on terminal focus-gain to restart the ticker's fetch countdown, so a
     /// focus-triggered fetch resets the interval (rather than firing again soon).
     fetch_timer_reset: std.atomic.Value(bool) = .init(false),
+    /// The newest ziggity release, once this session has looked for it (see
+    /// `takeUpdateCheck`) and got an answer.
+    newest_release: ?updatecheck.Version = null,
+    update_checked: bool = false,
     /// The ticker thread's cadences in milliseconds (0 = off), mirrored from
     /// `config` by `publishTimerIntervals`. The ticker reads these rather than
     /// `config` itself, which the UI thread replaces when switching to a
@@ -4654,11 +4659,11 @@ pub const App = struct {
     // dialog-grid selection keeps row slices by reference and reads them on a
     // later mouse-release, so they can't be transient render-time buffers.
     about_bufs: [12][256]u8 = undefined,
-    // The about-splash's clickable URLs (the repository and the donation link)
-    // and their grid regions (row + column span), set during render. A plain
+    // The about-splash's clickable URLs (the repository, the releases page when
+    // there is an update, and the donation link) and their grid regions (row + column span), set during render. A plain
     // click in a region opens that URL — the OSC 8 hyperlink alone isn't followed
     // because the app captures the mouse. `about_url_count` is reset each render.
-    about_urls: [2]AboutUrl = .{ .{}, .{} },
+    about_urls: [3]AboutUrl = .{ .{}, .{}, .{} },
     about_url_count: usize = 0,
     about_url_hovered: bool = false,
     // Last known pointer position (absolute cells; -1 = unknown), so the renderer
@@ -14321,6 +14326,22 @@ pub const App = struct {
             self.mutation_active or self.mutation_requested != null;
     }
 
+    /// Whether to look for a newer release now that everything has loaded. Yes
+    /// once per session, unless `update_check` is off.
+    pub fn takeUpdateCheck(self: *App) bool {
+        if (self.update_checked or !self.config.update_check) return false;
+        self.update_checked = true;
+        return true;
+    }
+
+    /// The release to tell the user about: newer than this binary, and not
+    /// switched off with `update_check = false`.
+    pub fn availableUpdate(self: *const App) ?updatecheck.Version {
+        if (!self.config.update_check) return null;
+        const release = self.newest_release orelse return null;
+        return if (updatecheck.isNewer(release, updatecheck.running_version)) release else null;
+    }
+
     /// The status to report to the terminal (see `ProgramStatus`). Only
     /// foreground work counts: the periodic background fetch and view refreshes
     /// would otherwise mark the tab busy with nothing the user asked for.
@@ -23147,6 +23168,37 @@ test "staging a whole hunk moves the cursor to the next hunk header (e2e)" {
     try std.testing.expectEqual(@as(u8, '@'), testLineLead(app.staging_diff, app.staging_cursor));
     try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+M") == null);
     try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+A") != null);
+}
+
+test "a newer release is looked for once per session, unless switched off" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+
+    app.config.update_check = false;
+    try std.testing.expect(!app.takeUpdateCheck());
+    // Moving to a repository whose config leaves it on still gets the one look.
+    app.config.update_check = true;
+    try std.testing.expect(app.takeUpdateCheck());
+    try std.testing.expect(!app.takeUpdateCheck());
+}
+
+test "availableUpdate follows update_check and the running version" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    try std.testing.expect(app.availableUpdate() == null);
+
+    const running = try std.SemanticVersion.parse(updatecheck.running_version);
+    app.newest_release = .{ .major = running.major, .minor = running.minor, .patch = 0 };
+    if (running.minor > 0) app.newest_release.?.minor -= 1;
+    try std.testing.expect(app.availableUpdate() == null);
+    app.newest_release.?.minor = running.minor + 1;
+    try std.testing.expectEqual(running.minor + 1, app.availableUpdate().?.minor);
+    app.config.update_check = false;
+    try std.testing.expect(app.availableUpdate() == null);
 }
 
 fn testApp(allocator: std.mem.Allocator, files: []model.FileStatus) !App {
