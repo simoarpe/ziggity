@@ -189,7 +189,8 @@ When a newer ziggity has been released, a badge on the top border of the main
 panel says so, without getting in the way of anything. The about screen adds the
 new version with a link to the release notes. ziggity looks once per launch,
 after everything has loaded, and never installs anything itself.
-`update_check = false` turns it off.
+`update_check = false` turns it off. Press `u` in the Status panel to check at
+any time and get an answer either way.
 
 ![Keybindings help overlay](screenshots/09-help.png)
 

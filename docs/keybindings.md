@@ -36,6 +36,7 @@ the written reference. Every binding is remappable, see
 - `ctrl+z`: undo the last operation (reflog reset, after confirmation)
 - `ctrl+r`: switch to a recently opened repository (see
   [comparison.md](comparison.md#jump-between-repositories))
+- `u` in the Status panel: check for a newer ziggity release
 - `ctrl+w`: toggle soft-wrapping of long lines in the diff panels (see
   [comparison.md](comparison.md#wrap-long-lines-on-demand))
 - `@`: command log (recent git commands ziggity ran)

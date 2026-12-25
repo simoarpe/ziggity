@@ -66,6 +66,7 @@ pub const Action = enum {
     edit_remote,
     remove_remote,
     set_upstream,
+    check_for_update,
     reset_commit,
     revert_commit,
     verify_commit,
@@ -244,6 +245,7 @@ pub fn isMutating(self: Action) bool {
         .start_commit_filter,
         .start_branch_filter,
         .open_status_filter,
+        .check_for_update,
         .confirm,
         .backspace,
         => false,
@@ -395,7 +397,12 @@ pub fn fromNormalKey(key: vaxis.Key, keymap: config_mod.KeyMap, focus: model.Foc
             if (keymap.stash_create_patch.matches(key)) return .stash_create_patch;
             if (keymap.stash_rename.matches(key)) return .stash_rename;
         },
-        .status, .main => {},
+        .status => {
+            if (keymap.check_for_update.matches(key)) return .check_for_update;
+        },
+        // No keys of its own: also the neutral focus that a drilled-in panel
+        // resolves its suppressed keys against (see `App.handleKey`).
+        .main => {},
     }
 
     // `y` copies the selected item. It is checked after the panel switch so the
@@ -490,8 +497,8 @@ test "list-level bindings are classified, and resolve to globals at neutral focu
     // sub-commits re-resolves them at a neutral focus to their global meaning.
     try std.testing.expect(isBranchManagement(fromNormalKey(testKey('R'), keymap, .branches).?));
     try std.testing.expect(isBranchManagement(fromNormalKey(testKey('f'), keymap, .branches).?));
-    try std.testing.expectEqual(Action.refresh, fromNormalKey(testKey('R'), keymap, .status).?);
-    try std.testing.expectEqual(Action.fetch, fromNormalKey(testKey('f'), keymap, .status).?);
+    try std.testing.expectEqual(Action.refresh, fromNormalKey(testKey('R'), keymap, .main).?);
+    try std.testing.expectEqual(Action.fetch, fromNormalKey(testKey('f'), keymap, .main).?);
 
     // In the Commits panel, f is fixup and g/t are reset/revert — all commit-list
     // bindings the commit-files view suppresses; f then falls through to fetch.
@@ -499,5 +506,5 @@ test "list-level bindings are classified, and resolve to globals at neutral focu
     try std.testing.expect(isCommitListAction(fromNormalKey(testKey('g'), keymap, .commits).?));
     try std.testing.expect(isCommitListAction(fromNormalKey(testKey('t'), keymap, .commits).?));
     // A neutral focus has no binding for g/t, so they become no-ops in the view.
-    try std.testing.expect(fromNormalKey(testKey('g'), keymap, .status) == null);
+    try std.testing.expect(fromNormalKey(testKey('g'), keymap, .main) == null);
 }

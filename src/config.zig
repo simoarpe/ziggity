@@ -87,6 +87,8 @@ pub const KeyMap = struct {
     // Open the recent-repositories switcher: jump to another repo opened earlier
     // in this or a past session, without restarting.
     recent_repos: Binding = .{ .codepoint = 'r', .ctrl = true },
+    /// In the Status panel: look for a newer ziggity release now.
+    check_for_update: Binding = .{ .codepoint = 'u' },
     // Toggle soft-wrapping of long lines in the diff panels (session-wide).
     toggle_wrap: Binding = .{ .codepoint = 'w', .ctrl = true },
     // Open the AI-generate menu on the Branches/Commits panels (PR description).

@@ -191,7 +191,8 @@ external_change_interval_secs = 2
 # on the main panel when there is one. It is a single `git ls-remote` of
 # ziggity's own release tags on GitHub, once per launch, in the background. It
 # sends nothing about you or your repositories, stays quiet when it fails, and
-# never installs anything. Set to false to turn it off. Default true.
+# never installs anything. Set to false to turn it off; `u` in the Status panel
+# still checks when you ask. Default true.
 update_check = true
 
 # Side panel layout: the Status panel is a fixed height, the Files, Branches
@@ -357,6 +358,7 @@ key.screen_mode_next = +
 key.screen_mode_prev = _
 key.conflict_menu = m
 key.command_log = @
+key.check_for_update = u         # in the Status panel
 
 # Theme colors are terminal palette indices (0-255):
 color.selected_bg = 4

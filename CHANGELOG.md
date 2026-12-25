@@ -25,6 +25,9 @@ Releases before 0.55.0 are listed on the
   sends nothing about you or your repositories, stays quiet when you are
   offline, and never installs anything itself. Set `update_check = false` to
   turn it off.
+- `u` in the Status panel checks for a newer version right away and tells you
+  the result, also when there is nothing new or GitHub cannot be reached. It
+  works with `update_check = false` too. Remap it with `key.check_for_update`.
 
 ## [0.76.0] - 2026-12-14
 

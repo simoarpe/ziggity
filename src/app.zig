@@ -4513,10 +4513,15 @@ pub const App = struct {
     /// Set on terminal focus-gain to restart the ticker's fetch countdown, so a
     /// focus-triggered fetch resets the interval (rather than firing again soon).
     fetch_timer_reset: std.atomic.Value(bool) = .init(false),
-    /// The newest ziggity release, once this session has looked for it (see
-    /// `takeUpdateCheck`) and got an answer.
+    /// The newest ziggity release, once a look for it (see `takeUpdateCheck`)
+    /// got an answer.
     newest_release: ?updatecheck.Version = null,
+    /// The one automatic look of the session is done, or not needed any more.
     update_checked: bool = false,
+    /// The user has asked for a look this session, and whether the answer to it
+    /// is still to come.
+    update_asked: bool = false,
+    update_answer_due: bool = false,
     /// The ticker thread's cadences in milliseconds (0 = off), mirrored from
     /// `config` by `publishTimerIntervals`. The ticker reads these rather than
     /// `config` itself, which the UI thread replaces when switching to a
@@ -5814,7 +5819,9 @@ pub const App = struct {
         // resolved before the `orelse return` because `C` (reset_cherry_pick)
         // has no meaning in the Branches focus, so it would otherwise bail here.
         var action = blk: {
-            const base = actions.fromNormalKey(key, self.config.keymap, self.focus);
+            // Tabbed into the about splash, the Status panel's keys still apply.
+            const focus = if (self.focus == .main and self.showAboutSplash()) .status else self.focus;
+            const base = actions.fromNormalKey(key, self.config.keymap, focus);
             if (self.branch_commits_active and !self.branch_files_active) {
                 if (self.config.keymap.cherry_pick.matches(key)) break :blk actions.Action.cherry_pick;
                 if (self.config.keymap.reset_cherry_pick.matches(key)) break :blk actions.Action.reset_cherry_pick;
@@ -5838,7 +5845,7 @@ pub const App = struct {
         // tree toggle, …) don't apply there.
         const in_files_subtab = self.focus == .files and self.files_tab != .files and actions.isFilesContentAction(action);
         if (in_branch_drill or in_commit_files or in_files_subtab or in_divergence) {
-            action = actions.fromNormalKey(key, self.config.keymap, .status) orelse return;
+            action = actions.fromNormalKey(key, self.config.keymap, .main) orelse return;
         }
         // While a slow op runs, navigation/inspection stay live but mutating
         // keys are ignored so a second git command can't race the first. The
@@ -6145,6 +6152,7 @@ pub const App = struct {
             .edit_remote => try branches_mod.startEditRemote(self),
             .remove_remote => try branches_mod.startRemoveRemote(self),
             .set_upstream => try branches_mod.setUpstreamToSelected(self),
+            .check_for_update => try self.requestUpdateCheck(),
             .reset_commit => try commitops_mod.startCommitResetMenu(self),
             .revert_commit => try commitops_mod.revertSelectedCommit(self),
             .verify_commit => try self.verifySelectedCommit(),
@@ -14326,18 +14334,44 @@ pub const App = struct {
             self.mutation_active or self.mutation_requested != null;
     }
 
-    /// Whether to look for a newer release now that everything has loaded. Yes
-    /// once per session, unless `update_check` is off.
-    pub fn takeUpdateCheck(self: *App) bool {
-        if (self.update_checked or !self.config.update_check) return false;
+    /// The user wants to know now whether there is a newer release. The answer
+    /// comes as a message, whatever it is. A look already under way serves.
+    fn requestUpdateCheck(self: *App) !void {
+        self.update_asked = true;
+        self.update_answer_due = true;
+        try self.setMessage("checking for updates...", .{});
+    }
+
+    /// Whether to look for a newer release now: when the user has asked, or once
+    /// per session on its own when everything has loaded, unless `update_check`
+    /// is off. Only to be called while no look is under way.
+    pub fn takeUpdateCheck(self: *App, all_loaded: bool) bool {
+        const due = all_loaded and self.config.update_check and !self.update_checked;
+        if (!due and !self.update_answer_due) return false;
         self.update_checked = true;
         return true;
     }
 
-    /// The release to tell the user about: newer than this binary, and not
-    /// switched off with `update_check = false`.
+    /// Take in what a look for a newer release found, null when it got no
+    /// answer. Only one the user asked for says so; the automatic one shows its
+    /// badge or nothing.
+    pub fn finishUpdateCheck(self: *App, found: ?updatecheck.Version) void {
+        if (found) |release| self.newest_release = release;
+        if (!self.update_answer_due) return;
+        self.update_answer_due = false;
+        if (found == null) {
+            self.setMessage("could not check for updates", .{}) catch {};
+        } else if (self.availableUpdate()) |v| {
+            self.setMessage("ziggity {d}.{d}.{d} is available", .{ v.major, v.minor, v.patch }) catch {};
+        } else {
+            self.setMessage("you have the latest version ({s})", .{updatecheck.running_version}) catch {};
+        }
+    }
+
+    /// The release to tell the user about: newer than this binary, and either
+    /// asked for or not switched off with `update_check = false`.
     pub fn availableUpdate(self: *const App) ?updatecheck.Version {
-        if (!self.config.update_check) return null;
+        if (!self.config.update_check and !self.update_asked) return null;
         const release = self.newest_release orelse return null;
         return if (updatecheck.isNewer(release, updatecheck.running_version)) release else null;
     }
@@ -23170,18 +23204,84 @@ test "staging a whole hunk moves the cursor to the next hunk header (e2e)" {
     try std.testing.expect(std.mem.indexOf(u8, app.staging_diff, "+A") != null);
 }
 
-test "a newer release is looked for once per session, unless switched off" {
+test "a newer release is looked for once per session, after loading, unless switched off" {
     const a = std.testing.allocator;
     var no_files = [_]model.FileStatus{};
     var app = try testApp(a, &no_files);
     defer deinitTestApp(&app);
 
     app.config.update_check = false;
-    try std.testing.expect(!app.takeUpdateCheck());
+    try std.testing.expect(!app.takeUpdateCheck(true));
     // Moving to a repository whose config leaves it on still gets the one look.
     app.config.update_check = true;
-    try std.testing.expect(app.takeUpdateCheck());
-    try std.testing.expect(!app.takeUpdateCheck());
+    try std.testing.expect(!app.takeUpdateCheck(false));
+    try std.testing.expect(app.takeUpdateCheck(true));
+    try std.testing.expect(!app.takeUpdateCheck(true));
+
+    // Nobody asked, so neither answer interrupts with a message.
+    try app.setMessage("ready", .{});
+    app.finishUpdateCheck(null);
+    app.finishUpdateCheck(.{ .major = 999, .minor = 0, .patch = 0 });
+    try std.testing.expectEqualStrings("ready", app.message);
+    try std.testing.expect(app.availableUpdate() != null);
+}
+
+test "u in the Status panel looks for a newer release and always answers" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+    app.config.update_check = false; // asking works all the same
+    app.async_active = true; // and so it does during another operation
+    app.focus = .status;
+
+    try app.handleKey(.{ .codepoint = 'u' });
+    try std.testing.expectEqualStrings("checking for updates...", app.message);
+    try std.testing.expect(app.takeUpdateCheck(false));
+    app.finishUpdateCheck(null);
+    try std.testing.expectEqualStrings("could not check for updates", app.message);
+    try std.testing.expect(!app.takeUpdateCheck(true));
+
+    try app.handleKey(.{ .codepoint = 'u' });
+    try std.testing.expect(app.takeUpdateCheck(false));
+    app.finishUpdateCheck(.{ .major = 0, .minor = 1, .patch = 0 });
+    try std.testing.expectEqualStrings("you have the latest version (" ++ updatecheck.running_version ++ ")", app.message);
+    try std.testing.expect(app.availableUpdate() == null);
+
+    try app.handleKey(.{ .codepoint = 'u' });
+    app.finishUpdateCheck(.{ .major = 999, .minor = 1, .patch = 2 });
+    try std.testing.expectEqualStrings("ziggity 999.1.2 is available", app.message);
+    try std.testing.expect(app.availableUpdate() != null);
+
+    // Losing the network later does not take back what is known.
+    try app.handleKey(.{ .codepoint = 'u' });
+    app.finishUpdateCheck(null);
+    try std.testing.expect(app.availableUpdate() != null);
+}
+
+test "u looks for a newer release from the Status panel and its about splash only" {
+    const a = std.testing.allocator;
+    var no_files = [_]model.FileStatus{};
+    var app = try testApp(a, &no_files);
+    defer deinitTestApp(&app);
+
+    // Tabbed into the main panel: over the splash it applies, over a diff not.
+    app.focus = .main;
+    app.main_origin = .files;
+    try app.handleKey(.{ .codepoint = 'u' });
+    try std.testing.expect(!app.update_asked);
+    app.main_origin = .status;
+    try std.testing.expect(app.showAboutSplash());
+    try app.handleKey(.{ .codepoint = 'u' });
+    try std.testing.expect(app.update_asked);
+
+    // In a branch's commit list `u` is a suppressed branch key, which must not
+    // turn into this one.
+    app.update_asked = false;
+    app.focus = .branches;
+    app.branch_commits_active = true;
+    try app.handleKey(.{ .codepoint = 'u' });
+    try std.testing.expect(!app.update_asked);
 }
 
 test "availableUpdate follows update_check and the running version" {

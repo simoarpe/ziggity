@@ -882,7 +882,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 if (update_check_future) |*f| {
                     f.await(io);
                     update_check_future = null;
-                    app.newest_release = update_check_run.result;
+                    app.finishUpdateCheck(update_check_run.result);
                 }
             },
             .commit_graph_done => {
@@ -1384,12 +1384,15 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
 
         // Everything has loaded and nothing else is running: the moment to look
         // for a newer ziggity release, out of the way of anything the user is
-        // waiting for.
+        // waiting for. A look the user asked for starts right away.
         const all_loaded = !app.foregroundBusy() and preview_future == null and worktree_future == null and
             scoped_load_future == null and commit_graph_future == null and pr_status_future == null;
-        if (all_loaded and app.takeUpdateCheck()) {
+        if (update_check_future == null and app.takeUpdateCheck(all_loaded)) {
             update_check_run = .{ .io = io, .loop = &loop, .environ = app.git.environ };
-            update_check_future = io.concurrent(updateCheckWorker, .{&update_check_run}) catch null;
+            update_check_future = io.concurrent(updateCheckWorker, .{&update_check_run}) catch blk: {
+                app.finishUpdateCheck(null);
+                break :blk null;
+            };
         }
 
         // Reflect foreground-busy state for the ticker (spinner animation speed).
@@ -2490,6 +2493,7 @@ const help_lines = [_][]const u8{
     "  q, ctrl+c      quit",
     "  R              refresh",
     "  1-5            jump to a panel; press again to cycle that panel's tabs",
+    "  u              in the Status panel, check for a newer ziggity release",
     "  h, left        focus the panel on the left",
     "  l, right       focus the panel on the right",
     "  j, down        move the selection down",
@@ -5065,8 +5069,9 @@ fn drawAbout(win: vaxis.Window, app: *app_mod.App) void {
         std.fmt.bufPrint(&cbuf, "Copyright {d}-{d} Simone Arpe", .{ start_year, year }) catch "Copyright Simone Arpe";
     aboutLine(win, app, &row, &slot, copyright, st.normal);
     aboutUrlLine(win, app, &row, &slot, "https://github.com/simoarpe/ziggity", withFg(st.normal, ui_theme.accent));
-    var vbuf: [48]u8 = undefined;
-    aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&vbuf, "version {s}", .{updatecheck_mod.running_version}) catch "version", st.normal);
+    var vbuf: [96]u8 = undefined;
+    var kbuf: [16]u8 = undefined;
+    aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&vbuf, "version {s}  ({s}: check for updates)", .{ updatecheck_mod.running_version, app.config.keymap.check_for_update.label(&kbuf) }) catch "version", st.normal);
     if (app.availableUpdate()) |v| {
         var ubuf: [96]u8 = undefined;
         aboutLine(win, app, &row, &slot, std.fmt.bufPrint(&ubuf, "{d}.{d}.{d} is available, see what's new:", .{ v.major, v.minor, v.patch }) catch "a new version is available:", st.header);
@@ -6083,7 +6088,7 @@ fn footerHints(c: FooterCtx) []const u8 {
         };
     }
     return switch (c.focus) {
-        .status => "1-5 panels  enter inspect  f fetch  p pull  P push" ++ global,
+        .status => "1-5 panels  enter inspect  u check for updates  f fetch  p pull  P push" ++ global,
         .files => unreachable,
         .branches => unreachable,
         .commits => if (c.divergence)
